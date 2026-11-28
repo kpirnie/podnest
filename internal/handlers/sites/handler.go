@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -492,6 +493,12 @@ func (h *Handler) apiCreateSite(w http.ResponseWriter, r *http.Request) {
 	// seed default configuration values for the site based on its type and handle any errors during configuration
 	m := modules.TypeModule(site.SiteType)
 	configs := m.SeedConfigs()
+	if defaults := configs[models.ConfigMariaDB]; defaults != nil {
+		// Full-scan logging is opt-in for new sites. Keep the shared fallback for existing sites.
+		settings := maps.Clone(defaults)
+		settings["log_queries_not_using_indexes"] = "0"
+		configs[models.ConfigMariaDB] = settings
+	}
 	for t, kv := range configs {
 		if err := db.SetConfigs(h.DB, site.ID, t, kv); err != nil {
 			logger.Error("failed to set config type %d for site %s: %v", t, site.Name, err)
