@@ -7,6 +7,8 @@ package stats
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strconv"
@@ -20,15 +22,7 @@ type trafficCounts struct {
 	hours     [24]StatusBreakdown
 	status    StatusBreakdown
 	bandwidth int64
-	ips       map[string]int
-	agents    map[string]int
-	hosts     map[string]int
-}
-
-func newTrafficCounts() *trafficCounts {
-	return &trafficCounts{
-		ips: make(map[string]int), agents: make(map[string]int), hosts: make(map[string]int),
-	}
+	rankings  trafficRankings
 }
 
 func (counts *StatusBreakdown) addCode(code int) {
@@ -51,42 +45,31 @@ func (counts *StatusBreakdown) merge(other StatusBreakdown) {
 	counts.S5xx += other.S5xx
 }
 
-func (counts *trafficCounts) merge(other *trafficCounts) {
+func (counts *trafficCounts) merge(ctx context.Context, other *trafficCounts) error {
 	counts.status.merge(other.status)
 	counts.bandwidth += other.bandwidth
 	for i, hour := range other.hours {
 		counts.hours[i].merge(hour)
 	}
-	for ip, n := range other.ips {
-		counts.ips[ip] += n
-	}
-	for agent, n := range other.agents {
-		counts.agents[agent] += n
-	}
-	for host, n := range other.hosts {
-		counts.hosts[host] += n
-	}
-}
-
-func (counts *trafficCounts) cacheSize() int {
-	// Include map storage, string backing data and the fixed-size hour counters.
-	size := 1024
-	for _, items := range []map[string]int{counts.ips, counts.agents, counts.hosts} {
-		for key := range items {
-			size += 64 + len(key)
-			if size > trafficSourceCacheBytes {
-				return size
+	for kind, values := range other.rankings.values {
+		for key, n := range values {
+			if err := counts.rankings.add(ctx, kind, key, n, true); err != nil {
+				return err
 			}
 		}
 	}
-	return size
+	return nil
 }
 
-func (counts *trafficCounts) stats(window time.Time, includeHosts bool) *TrafficStats {
+func (counts *trafficCounts) stats(ctx context.Context, window time.Time, includeHosts bool) (*TrafficStats, error) {
+	rankings, err := counts.rankings.top(ctx)
+	if err != nil {
+		return nil, err
+	}
 	stats := &TrafficStats{
 		HitsPerHour: make([]HourBucket, len(counts.hours)),
 		StatusCodes: counts.status, TotalBandwidth: counts.bandwidth,
-		TopIPs: topN(counts.ips, 10), TopUAs: topN(counts.agents, 10),
+		TopIPs: rankings[rankIP], TopUAs: rankings[rankAgent],
 	}
 	start := window.Truncate(time.Hour).Add(-23 * time.Hour)
 	for i, hour := range counts.hours {
@@ -95,10 +78,10 @@ func (counts *trafficCounts) stats(window time.Time, includeHosts bool) *Traffic
 			S2xx: hour.S2xx, S3xx: hour.S3xx, S4xx: hour.S4xx, S5xx: hour.S5xx,
 		}
 	}
-	if includeHosts && len(counts.hosts) > 0 {
-		stats.TopSites = topN(counts.hosts, 10)
+	if includeHosts {
+		stats.TopSites = rankings[rankHost]
 	}
-	return stats
+	return stats, nil
 }
 
 func loadTrafficStats(ctx context.Context, scope string, sources []trafficSource, includeHosts bool) (*TrafficStats, error) {
@@ -108,24 +91,31 @@ func loadTrafficStats(ctx context.Context, scope string, sources []trafficSource
 		key.source = sources[0]
 	}
 	return globalCache.load(ctx, key, func(ctx context.Context) (*TrafficStats, int, error) {
-		var total *trafficCounts
+		total := &trafficCounts{}
+		defer total.rankings.close()
 		complete := true
-		if len(sources) != 1 {
-			total = newTrafficCounts()
-		}
 		for _, source := range sources {
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
 			sourceKey := trafficCacheKey{window: window, source: source}
 			counts, err := sourceCache.load(ctx, sourceKey, func(ctx context.Context) (*trafficCounts, int, error) {
-				counts := newTrafficCounts()
-				err := scanTrafficSource(ctx, source, window, counts)
-				if err != nil {
-					return counts, 0, err
+				counts := &trafficCounts{}
+				err := scanTrafficSource(ctx, source, window, counts, false)
+				if errors.Is(err, errRankingBudget) {
+					return nil, 0, err
 				}
-				return counts, counts.cacheSize(), nil
+				return counts, 1024 + counts.rankings.bytes, err
 			})
+			if errors.Is(err, errRankingBudget) {
+				// A source too large for a reusable snapshot is scanned directly
+				// into the scope's disk-backed accumulator.
+				err = scanTrafficSource(ctx, source, window, total, true)
+				counts = nil
+				if total.rankings.err != nil {
+					return nil, 0, fmt.Errorf("spill traffic rankings: %w", total.rankings.err)
+				}
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, 0, ctx.Err()
@@ -133,25 +123,32 @@ func loadTrafficStats(ctx context.Context, scope string, sources []trafficSource
 				complete = false
 				logger.Error("stats: traffic parse %s: %v", source.path, err)
 			}
-			if len(sources) == 1 {
-				total = counts
-			} else if counts != nil {
-				total.merge(counts)
+			if counts == nil {
+				continue
 			}
-		}
-		if total == nil {
-			total = newTrafficCounts()
+			if len(sources) == 1 {
+				size := 0
+				if !complete {
+					size = -1
+				}
+				stats, err := counts.stats(ctx, window, includeHosts)
+				return stats, size, err
+			}
+			if err := total.merge(ctx, counts); err != nil {
+				return nil, 0, fmt.Errorf("merge traffic rankings: %w", err)
+			}
 		}
 		size := 0
 		if !complete {
 			size = -1
 		}
-		return total.stats(window, includeHosts), size, nil
+		stats, err := total.stats(ctx, window, includeHosts)
+		return stats, size, err
 	})
 }
 
 // scanTrafficSource reads into private counters before publishing an immutable snapshot.
-func scanTrafficSource(ctx context.Context, src trafficSource, window time.Time, counts *trafficCounts) error {
+func scanTrafficSource(ctx context.Context, src trafficSource, window time.Time, counts *trafficCounts, allowSpill bool) error {
 	cutoff := window.Add(-24 * time.Hour)
 	firstHour := window.Truncate(time.Hour).Add(-23 * time.Hour)
 	f, err := os.Open(src.path)
@@ -224,15 +221,12 @@ func scanTrafficSource(ctx context.Context, src trafficSource, window time.Time,
 			continue
 		}
 
-		clientIP := strings.Clone(fields[7])
+		clientIP := fields[7]
 		ua := ""
 		if len(fields) >= 9 {
 			// ua field is quoted; join remaining fields and strip quotes
 			raw := strings.Join(fields[8:], " ")
 			ua = strings.Trim(raw, "\"")
-			if len(fields) == 9 {
-				ua = strings.Clone(ua)
-			}
 		}
 
 		// skip anything outside the 24h window
@@ -241,12 +235,18 @@ func scanTrafficSource(ctx context.Context, src trafficSource, window time.Time,
 		}
 
 		counts.bandwidth += bytes
-		counts.ips[clientIP]++
+		if err := counts.rankings.add(ctx, rankIP, clientIP, 1, allowSpill); err != nil {
+			return err
+		}
 		if ua != "" {
-			counts.agents[ua]++
+			if err := counts.rankings.add(ctx, rankAgent, ua, 1, allowSpill); err != nil {
+				return err
+			}
 		}
 		if src.siteID != 0 {
-			counts.hosts[strings.Clone(host)]++
+			if err := counts.rankings.add(ctx, rankHost, host, 1, allowSpill); err != nil {
+				return err
+			}
 		}
 
 		counts.status.addCode(statusCode)
