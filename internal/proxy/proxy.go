@@ -185,6 +185,7 @@ func New(cfg Config) *Proxy {
 				KeepAlive: 30 * time.Second, // keep-alive probe interval
 			}).DialContext,
 			TLSHandshakeTimeout:   10 * time.Second, // max time for TLS handshake to upstream
+			DisableCompression:    true, // preserve the client's Accept-Encoding
 			ResponseHeaderTimeout: 60 * time.Second, // max time waiting for first response byte
 			MaxIdleConns:          500,
 			MaxIdleConnsPerHost:   100,
@@ -196,6 +197,7 @@ func New(cfg Config) *Proxy {
 		rpTransport: &http.Transport{
 			DialContext:           rpDialer.DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
+			DisableCompression:    true, // preserve the client's Accept-Encoding
 			ResponseHeaderTimeout: 60 * time.Second,
 			MaxIdleConns:          200,
 			MaxIdleConnsPerHost:   20,
@@ -206,6 +208,7 @@ func New(cfg Config) *Proxy {
 		rpVerifyTransport: &http.Transport{
 			DialContext:           rpDialer.DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
+			DisableCompression:    true, // preserve the client's Accept-Encoding
 			ResponseHeaderTimeout: 60 * time.Second,
 			MaxIdleConns:          200,
 			MaxIdleConnsPerHost:   20,

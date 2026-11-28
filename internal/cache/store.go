@@ -7,6 +7,7 @@ package cache
 import (
 	"container/list"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -123,19 +124,28 @@ func (s *Store) Get(primary string, reqHeader http.Header, now time.Time) (*Entr
 }
 
 // Put stores an entry, evicting least recently used entries to stay within max
-// bytes. Fills from before a purge are discarded.
+// bytes. Fills from before a purge are discarded. A changed Vary list
+// invalidates all older variants of that primary key.
 func (s *Store) Put(primary string, names []string, reqHeader http.Header, e *Entry, max int64, generation uint64) {
 	e.primary = primary
 	e.key = variantKey(primary, names, reqHeader)
 	e.size = int64(len(e.key)) + e.Length + headerSize(e.Header)
-	if e.size > max {
-		return
-	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if generation != s.generation {
+		return
+	}
+
+	if previous, ok := s.vary[primary]; ok && !slices.Equal(previous, names) {
+		for _, el := range s.entries {
+			if el.Value.(*Entry).primary == primary {
+				s.remove(el)
+			}
+		}
+	}
+	if e.size > max {
 		return
 	}
 
