@@ -115,7 +115,6 @@ func (m Module) apiCreateBackup(w http.ResponseWriter, r *http.Request, site *mo
 			logger.Error("apiCreateBackup: site %d: %v", site.ID, err)
 			return
 		}
-		_ = db.ClearBackupError(m.DB, site.ID)
 		logger.Debug("apiCreateBackup: backup %d complete for site %d", id, site.ID)
 	})
 	logger.Debug("apiCreateBackup: queued backup for site %d", site.ID)

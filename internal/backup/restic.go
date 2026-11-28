@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -162,6 +163,7 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 	// hold the total size of data added across all repos for this backup run
 	var totalSize int64
 	var backupType int
+	var retentionErr error
 
 	// if local backup is enabled, run restic backup for the file tree and DB dump
 	if repo.LocalEnabled {
@@ -185,6 +187,7 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 		// apply retention policy and prune
 		if err := m.forgetPrune(ctx, repo.LocalPath, localEnv); err != nil {
 			logger.Warn("Backup: local forget/prune failed for site %d: %v", site.ID, err)
+			retentionErr = errors.Join(retentionErr, fmt.Errorf("local: %w", err))
 		}
 		backupType = models.BackupTypeLocal
 	}
@@ -209,6 +212,7 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 		// apply retention policy and prune
 		if err := m.forgetPrune(ctx, s3Repo, s3Env); err != nil {
 			logger.Warn("Backup: S3 forget/prune failed for site %d: %v", site.ID, err)
+			retentionErr = errors.Join(retentionErr, fmt.Errorf("S3: %w", err))
 		}
 		if backupType == 0 {
 			backupType = models.BackupTypeS3
@@ -237,6 +241,12 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 	id, err := db.CreateBackup(m.db, b)
 	if err != nil {
 		return 0, err
+	}
+
+	if retentionErr != nil {
+		_ = db.SetBackupError(m.db, site.ID, fmt.Sprintf("Backup snapshots saved. Retention warning: %v", retentionErr))
+	} else {
+		_ = db.ClearBackupError(m.db, site.ID)
 	}
 
 	// bring the record list in line with what survived the retention prune
@@ -360,35 +370,10 @@ func (m *Manager) backupDB(ctx context.Context, site *models.Site, repoPath stri
 // record. Nginx serves the maintenance page for the duration.
 func (m *Manager) Restore(ctx context.Context, site *models.Site, backup *models.Backup) (err error) {
 
-	// look up the repo for this site; we need the password and repo type to know
-	repo, err := db.GetBackupRepo(m.db, site.ID)
-	if err != nil || repo == nil {
-		return fmt.Errorf("restore: no repo configured for site %s", site.Name)
-	}
-
-	// load S3 config if needed for this backup type
-	s3, err := m.loadS3Config()
+	hasDB := modules.TypeModule(site.SiteType).HasDatabase()
+	sourceBackup, err := m.resolveBackupSnapshots(ctx, site, backup, hasDB)
 	if err != nil {
-		return err
-	}
-
-	// resolve which repo to restore from based on the backup type
-	var repoPath string
-	var env []string
-
-	// find the actual backup type so we can set up the repo path and env correctly
-	switch backup.BackupType {
-	case models.BackupTypeLocal:
-		repoPath = repo.LocalPath
-		env = resticEnv(repo.RepoPassword, nil)
-	case models.BackupTypeS3:
-		if s3 == nil {
-			return fmt.Errorf("restore: S3 not configured")
-		}
-		repoPath = s3RepoURL(s3.endpoint, s3.bucket, site.Name)
-		env = resticEnv(repo.RepoPassword, s3)
-	default:
-		return fmt.Errorf("restore: unknown backup type %d", backup.BackupType)
+		return fmt.Errorf("restore: %w", err)
 	}
 
 	// setup the site directory string
@@ -406,14 +391,10 @@ func (m *Manager) Restore(ctx context.Context, site *models.Site, backup *models
 		}
 	}()
 
-	fileSnapshot, err := m.findSnapshot(ctx, repoPath, env, backup.SnapshotID, "files")
-	if err != nil {
-		return err
-	}
 	source := filepath.Join(siteDir, "html")
 	target := filepath.Join(restore.dir, "snapshot")
-	cmd := exec.CommandContext(ctx, resticBin, "-r", repoPath, "restore", fileSnapshot, "--target", target, "--include", source, "--verify")
-	cmd.Env = env
+	cmd := exec.CommandContext(ctx, resticBin, "-r", sourceBackup.repo, "restore", sourceBackup.files, "--target", target, "--include", source, "--verify")
+	cmd.Env = sourceBackup.env
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("stage Restic files: %w", err)
 	}
@@ -425,13 +406,8 @@ func (m *Manager) Restore(ctx context.Context, site *models.Site, backup *models
 	m.prepareStagedHTML(stagedHTML, site.ID)
 
 	stagedSQL := filepath.Join(restore.dir, "incoming.sql")
-	hasDB := modules.TypeModule(site.SiteType).HasDatabase()
 	if hasDB {
-		snapshot, err := m.findSnapshot(ctx, repoPath, env, backup.SnapshotID, "db")
-		if err != nil {
-			return err
-		}
-		if err := stageResticDB(ctx, repoPath, env, snapshot, stagedSQL); err != nil {
+		if err := stageResticDB(ctx, sourceBackup.repo, sourceBackup.env, sourceBackup.database, stagedSQL); err != nil {
 			return err
 		}
 	}
@@ -497,59 +473,126 @@ func stageResticDB(ctx context.Context, repoPath string, env []string, snapID, p
 // kind ("files" or "db"). The DB snapshot is identified by having a single
 // path entry of "db_dump.sql"; the file snapshot has directory paths.
 func (m *Manager) findSnapshot(ctx context.Context, repoPath string, env []string, tag, kind string) (string, error) {
+	snapshots, err := listResticSnapshots(ctx, repoPath, env)
+	if err != nil {
+		return "", err
+	}
+	return snapshotID(snapshots, tag, kind)
+}
 
-	// list ALL snapshots — tag filtering via restic CLI can miss stdin snapshots
-	cmd := exec.CommandContext(ctx, resticBin,
-		"-r", repoPath, "snapshots", "--json",
-	)
+type resticSnapshot struct {
+	ID    string   `json:"id"`
+	Tags  []string `json:"tags"`
+	Paths []string `json:"paths"`
+}
+
+// listResticSnapshots reads the full listing because Restic tag filtering can
+// miss stdin snapshots. Callers match the backup tag against the returned tags.
+func listResticSnapshots(ctx context.Context, repoPath string, env []string) ([]resticSnapshot, error) {
+	cmd := exec.CommandContext(ctx, resticBin, "-r", repoPath, "snapshots", "--json")
 	cmd.Env = env
-
-	// capture the output for parsing
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("findSnapshot: restic snapshots: %w", err)
+		return nil, fmt.Errorf("restic snapshots: %w", err)
 	}
-
-	// parse the JSON output to find the snapshot with the given tag and kind
-	var snaps []struct {
-		ID    string   `json:"id"`
-		Tags  []string `json:"tags"`
-		Paths []string `json:"paths"`
+	var snapshots []resticSnapshot
+	if err := json.Unmarshal(out, &snapshots); err != nil {
+		return nil, fmt.Errorf("parse Restic snapshots: %w", err)
 	}
-	if err := json.Unmarshal(out, &snaps); err != nil {
-		return "", fmt.Errorf("findSnapshot: parse: %w", err)
+	if snapshots == nil {
+		return nil, errors.New("Restic snapshot listing must be a JSON array")
 	}
+	return snapshots, nil
+}
 
-	// loop over snapshots to find one that matches the tag and kind criteria
-	for _, s := range snaps {
-
-		// check tag matches manually
-		hasTag := false
-		for _, t := range s.Tags {
-			if t == tag {
-				hasTag = true
-				break
-			}
-		}
-		if !hasTag {
+func snapshotID(snapshots []resticSnapshot, tag, kind string) (string, error) {
+	for _, snapshot := range snapshots {
+		if !slices.Contains(snapshot.Tags, tag) {
 			continue
 		}
-
-		logger.Debug("findSnapshot: candidate %s tags=%v paths=%v", s.ID, s.Tags, s.Paths)
-
-		// DB snapshot has exactly one path of "db_dump.sql"; file snapshot has multiple paths that are not "db_dump.sql"
-		isDB := len(s.Paths) == 1 &&
-			(s.Paths[0] == "db_dump.sql" || s.Paths[0] == "/db_dump.sql")
-		if kind == "db" && isDB {
-			return s.ID, nil
-		}
-		if kind == "files" && !isDB {
-			return s.ID, nil
+		isDB := len(snapshot.Paths) == 1 &&
+			(snapshot.Paths[0] == "db_dump.sql" || snapshot.Paths[0] == "/db_dump.sql")
+		if (kind == "db" && isDB) || (kind == "files" && !isDB) {
+			if !validDRSnapshotID(snapshot.ID) {
+				return "", fmt.Errorf("invalid %s snapshot ID for tag %s", kind, tag)
+			}
+			return snapshot.ID, nil
 		}
 	}
+	return "", fmt.Errorf("no %s snapshot for tag %s", kind, tag)
+}
 
-	// if we get here, no matching snapshot was found
-	return "", fmt.Errorf("findSnapshot: no %s snapshot for tag %s", kind, tag)
+type backupSnapshots struct {
+	repo     string
+	env      []string
+	files    string
+	database string
+}
+
+// resolveBackupSnapshots checks the recorded destination first and falls back
+// to the other configured repository. A site's files and DB must come from
+// the same destination.
+func (m *Manager) resolveBackupSnapshots(ctx context.Context, site *models.Site, backup *models.Backup, hasDB bool) (backupSnapshots, error) {
+	repo, err := db.GetBackupRepo(m.db, site.ID)
+	if err != nil {
+		return backupSnapshots{}, fmt.Errorf("load backup repository: %w", err)
+	}
+	if repo == nil {
+		return backupSnapshots{}, fmt.Errorf("no backup repository configured for site %s", site.Name)
+	}
+	destinations := [2]int{models.BackupTypeLocal, models.BackupTypeS3}
+	switch backup.BackupType {
+	case models.BackupTypeLocal:
+	case models.BackupTypeS3:
+		destinations[0], destinations[1] = destinations[1], destinations[0]
+	default:
+		return backupSnapshots{}, fmt.Errorf("unknown backup type %d", backup.BackupType)
+	}
+	var lookupErr error
+	for _, destination := range destinations {
+		if ctx.Err() != nil {
+			return backupSnapshots{}, ctx.Err()
+		}
+		source, err := m.lookupBackupSnapshots(ctx, site, repo, backup.SnapshotID, destination, hasDB)
+		if err == nil {
+			return source, nil
+		}
+		lookupErr = errors.Join(lookupErr, err)
+	}
+	return backupSnapshots{}, lookupErr
+}
+
+func (m *Manager) lookupBackupSnapshots(ctx context.Context, site *models.Site, repo *models.BackupRepo, tag string, destination int, hasDB bool) (backupSnapshots, error) {
+	label := "local"
+	path := repo.LocalPath
+	var s3 *s3Config
+	if destination == models.BackupTypeS3 {
+		label = "S3"
+		var err error
+		s3, err = m.loadS3Config()
+		if err != nil {
+			return backupSnapshots{}, fmt.Errorf("load S3 backup settings: %w", err)
+		}
+		if s3 == nil {
+			return backupSnapshots{}, errors.New("S3 backup repository is not configured")
+		}
+		path = s3RepoURL(s3.endpoint, s3.bucket, site.Name)
+	}
+	if path == "" {
+		return backupSnapshots{}, errors.New("local backup repository is not configured")
+	}
+	source := backupSnapshots{repo: path, env: resticEnv(repo.RepoPassword, s3)}
+	snapshots, err := listResticSnapshots(ctx, source.repo, source.env)
+	if err == nil {
+		source.files, err = snapshotID(snapshots, tag, "files")
+	}
+	if err == nil && hasDB {
+		source.database, err = snapshotID(snapshots, tag, "db")
+	}
+	if err != nil {
+		return backupSnapshots{}, fmt.Errorf("%s backup: %w", label, err)
+	}
+	return source, nil
 }
 
 // forgetPrune applies the configured retention policy and prunes unreachable data
@@ -585,32 +628,14 @@ func (m *Manager) forgetPrune(ctx context.Context, repoPath string, env []string
 
 // snapshotTags returns the set of run tags still present in a restic repo
 func (m *Manager) snapshotTags(ctx context.Context, repoPath string, env []string) (map[string]bool, error) {
-
-	// list ALL snapshots — tag filtering via restic CLI can miss stdin snapshots
-	cmd := exec.CommandContext(ctx, resticBin,
-		"-r", repoPath, "snapshots", "--json",
-	)
-	cmd.Env = env
-
-	// capture the output for parsing
-	out, err := cmd.Output()
+	snapshots, err := listResticSnapshots(ctx, repoPath, env)
 	if err != nil {
-		return nil, fmt.Errorf("snapshotTags: restic snapshots: %w", err)
+		return nil, err
 	}
-
-	// parse the JSON output; only the tags matter here
-	var snaps []struct {
-		Tags []string `json:"tags"`
-	}
-	if err := json.Unmarshal(out, &snaps); err != nil {
-		return nil, fmt.Errorf("snapshotTags: parse: %w", err)
-	}
-
-	// collect every tag still living in the repo
 	tags := make(map[string]bool)
-	for _, s := range snaps {
-		for _, t := range s.Tags {
-			tags[t] = true
+	for _, snapshot := range snapshots {
+		for _, tag := range snapshot.Tags {
+			tags[tag] = true
 		}
 	}
 	return tags, nil
@@ -693,74 +718,76 @@ func (m *Manager) EnsureRepo(ctx context.Context, site *models.Site) (*models.Ba
 // repos. The DB record deletion is handled by the calling handler.
 func (m *Manager) DeleteSnapshot(ctx context.Context, site *models.Site, b *models.Backup) error {
 
-	// look up the repo for this site
+	if backupTag := b.SnapshotID; strings.TrimSpace(backupTag) == "" {
+		return errors.New("delete backup: empty snapshot tag")
+	}
 	repo, err := db.GetBackupRepo(m.db, site.ID)
-	if err != nil || repo == nil {
-		return nil
-	}
-
-	// load S3 config if needed for S3 backups
-	s3, err := m.loadS3Config()
 	if err != nil {
-		return err
+		return fmt.Errorf("delete backup: load repository: %w", err)
+	}
+	if repo == nil {
+		return errors.New("delete backup: no repository configured")
 	}
 
-	// forget by tag across both repos — restic forget --tag removes all
-	// snapshots carrying that tag, which covers both the file and DB snapshots
-	forget := func(repoPath string, env []string) error {
-
-		// clear any stale locks before attempting forget
-		unlockCmd := exec.CommandContext(ctx, resticBin, "-r", repoPath, "unlock")
-		unlockCmd.Env = env
-		_ = unlockCmd.Run() // best-effort, ignore errors
-
-		// list snapshots matching the tag to get their IDs
-		listCmd := exec.CommandContext(ctx, resticBin,
-			"-r", repoPath, "snapshots", "--tag", b.SnapshotID, "--json",
-		)
-		listCmd.Env = env
-		out, err := listCmd.Output()
+	local := repo.LocalEnabled || b.BackupType == models.BackupTypeLocal
+	remote := repo.S3Enabled || b.BackupType == models.BackupTypeS3
+	if !local && !remote {
+		return errors.New("delete backup: no snapshot destination")
+	}
+	if local && repo.LocalPath == "" {
+		return errors.New("delete backup: local repository path is missing")
+	}
+	var s3 *s3Config
+	if remote {
+		s3, err = m.loadS3Config()
 		if err != nil {
-			return fmt.Errorf("restic snapshots: %w", err)
+			return fmt.Errorf("delete backup: load S3 settings: %w", err)
 		}
+		if s3 == nil {
+			return errors.New("delete backup: S3 repository is not configured")
+		}
+	}
 
-		// parse the JSON output
-		var snaps []struct {
-			ID string `json:"id"`
+	forget := func(repoPath string, env []string) error {
+		unlock := exec.CommandContext(ctx, resticBin, "-r", repoPath, "unlock")
+		unlock.Env = env
+		_ = unlock.Run()
+
+		snapshots, err := listResticSnapshots(ctx, repoPath, env)
+		if err != nil {
+			return err
 		}
-		if err := json.Unmarshal(out, &snaps); err != nil || len(snaps) == 0 {
-			logger.Debug("DeleteSnapshot: no snapshots found for tag %s", b.SnapshotID)
+		var ids []string
+		for _, snapshot := range snapshots {
+			if !slices.Contains(snapshot.Tags, b.SnapshotID) {
+				continue
+			}
+			if !validDRSnapshotID(snapshot.ID) {
+				return errors.New("invalid snapshot ID in Restic listing")
+			}
+			ids = append(ids, snapshot.ID)
+		}
+		if len(ids) == 0 {
 			return nil
-		}
-
-		// forget each snapshot by ID, then prune
-		ids := make([]string, len(snaps))
-		for i, s := range snaps {
-			ids[i] = s.ID
 		}
 		args := append([]string{"-r", repoPath, "forget", "--prune"}, ids...)
 		cmd := exec.CommandContext(ctx, resticBin, args...)
 		cmd.Env = env
-
-		// capture stderr for error reporting
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("restic forget: %w", err)
 		}
 		return nil
 	}
 
-	// forget snapshots for this backup's tag in local repo's
-	if repo.LocalEnabled {
+	if local {
 		if err := forget(repo.LocalPath, resticEnv(repo.RepoPassword, nil)); err != nil {
-			return err
+			return fmt.Errorf("delete local backup: %w", err)
 		}
 	}
-
-	// forget snapshots for this backup's tag in S3 repo if enabled and configured
-	if repo.S3Enabled && s3 != nil {
-		s3Repo := s3RepoURL(s3.endpoint, s3.bucket, site.Name)
-		if err := forget(s3Repo, resticEnv(repo.RepoPassword, s3)); err != nil {
-			return err
+	if remote {
+		path := s3RepoURL(s3.endpoint, s3.bucket, site.Name)
+		if err := forget(path, resticEnv(repo.RepoPassword, s3)); err != nil {
+			return fmt.Errorf("delete S3 backup: %w", err)
 		}
 	}
 
@@ -774,52 +801,11 @@ func (m *Manager) DeleteSnapshot(ctx context.Context, site *models.Site, b *mode
 // self-contained archive restorable without restic.
 func (m *Manager) Export(ctx context.Context, site *models.Site, backup *models.Backup, w io.Writer) error {
 
-	// look up the repo for this site
-	repo, err := db.GetBackupRepo(m.db, site.ID)
-	if err != nil || repo == nil {
-		return fmt.Errorf("export: no repo configured for site %s", site.Name)
-	}
-
-	// load S3 config if needed for S3 backups
-	s3, err := m.loadS3Config()
+	source, err := m.resolveBackupSnapshots(ctx, site, backup, modules.TypeModule(site.SiteType).HasDatabase())
 	if err != nil {
-		return err
+		return fmt.Errorf("export: %w", err)
 	}
-
-	// resolve which repo to export from based on the backup type
-	var repoPath string
-	var env []string
-	switch backup.BackupType {
-	case models.BackupTypeLocal:
-		repoPath = repo.LocalPath
-		env = resticEnv(repo.RepoPassword, nil)
-	case models.BackupTypeS3:
-		if s3 == nil {
-			return fmt.Errorf("export: S3 not configured")
-		}
-		repoPath = s3RepoURL(s3.endpoint, s3.bucket, site.Name)
-		env = resticEnv(repo.RepoPassword, s3)
-	default:
-		return fmt.Errorf("export: unknown backup type %d", backup.BackupType)
-	}
-
-	// find the file snapshot ID up front so we fail fast before writing output
-	fileSnapID, err := m.findSnapshot(ctx, repoPath, env, backup.SnapshotID, "files")
-	if err != nil {
-		return fmt.Errorf("export: find file snapshot: %w", err)
-	}
-
-	// only the db snapshot lookup remains before staging; resolve it now so
-	// every metadata failure happens ahead of the first byte of output
-	var dbSnapID string
-	if modules.TypeModule(site.SiteType).HasDatabase() {
-		dbSnapID, err = m.findSnapshot(ctx, repoPath, env, backup.SnapshotID, "db")
-		if err != nil {
-			return fmt.Errorf("export: find db snapshot: %w", err)
-		}
-	}
-
-	return m.exportSiteSnapshots(ctx, site, backup, repoPath, env, fileSnapID, dbSnapID, filepath.Join(m.appPath, "sites", site.Name), w)
+	return m.exportSiteSnapshots(ctx, site, backup, source.repo, source.env, source.files, source.database, filepath.Join(m.appPath, "sites", site.Name), w)
 }
 
 func (m *Manager) exportSiteSnapshots(ctx context.Context, site *models.Site, backup *models.Backup, repoPath string, env []string, fileSnapID, dbSnapID, archiveRoot string, w io.Writer) error {

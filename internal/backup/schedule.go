@@ -163,7 +163,6 @@ func (m *Manager) runScheduledBackups(ctx context.Context) {
 				_ = db.SetBackupError(m.db, site.ID, err.Error())
 			} else {
 				logger.Debug("scheduler: backup complete for site %s", site.Name)
-				_ = db.ClearBackupError(m.db, site.ID)
 			}
 		})
 	}

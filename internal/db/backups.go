@@ -90,7 +90,7 @@ func InsertBackupRepo(db *sql.DB, r *models.BackupRepo) error {
 	return nil
 }
 
-// SetBackupError records the most recent scheduled backup failure for a site
+// SetBackupError records the most recent backup failure or retention warning for a site
 func SetBackupError(db *sql.DB, siteID int64, errMsg string) error {
 	now := time.Now().UTC()
 	_, err := db.Exec(`
@@ -105,7 +105,7 @@ func SetBackupError(db *sql.DB, siteID int64, errMsg string) error {
 	return err
 }
 
-// ClearBackupError clears any recorded backup failure for a site after a successful run
+// ClearBackupError clears the backup status after a run completes without warnings
 func ClearBackupError(db *sql.DB, siteID int64) error {
 	now := time.Now().UTC()
 	_, err := db.Exec(`
