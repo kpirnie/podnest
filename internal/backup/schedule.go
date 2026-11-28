@@ -16,6 +16,9 @@ import (
 	"podnest/internal/logger"
 )
 
+// A slot stays occupied through the repository's inline retention and prune.
+const scheduledBackupConcurrency = 2
+
 // StartScheduler launches the background cron scheduler goroutine.
 // It reads backup_schedule from settings on startup and whenever Reschedule
 // is called.
@@ -96,8 +99,8 @@ func (m *Manager) runScheduler(ctx context.Context) {
 	}
 }
 
-// runScheduledBackups fires a concurrent backup for every site that has a
-// repo with at least one destination enabled
+// runScheduledBackups backs up sites with an enabled destination while
+// limiting concurrent dump, snapshot, and prune work.
 func (m *Manager) runScheduledBackups(ctx context.Context) {
 	logger.Debug("scheduler: starting backup run")
 
@@ -108,10 +111,10 @@ func (m *Manager) runScheduledBackups(ctx context.Context) {
 		return
 	}
 
-	// run a backup for each site that has a repo with at least one destination enabled
 	var wg sync.WaitGroup
+	slots := make(chan struct{}, scheduledBackupConcurrency)
 
-	// we run backups in parallel but with a shared context
+	// Wait for a busy site independently so it cannot occupy a backup slot.
 	for _, site := range sites {
 		site := site
 
@@ -132,12 +135,9 @@ func (m *Manager) runScheduledBackups(ctx context.Context) {
 		// run the backup in a separate goroutine
 		m.Go(func(jctx context.Context) {
 			defer wg.Done()
-			bCtx, cancel := context.WithTimeout(jctx, 2*time.Hour)
-			defer cancel()
-
-			// wait for whatever is running on the site to finish, bounded by the
-			// same timeout and the shutdown context; other sites are unaffected
-			claim, err := m.WaitClaim(bCtx, site.ID, ClaimScheduled)
+			claimCtx, cancelClaim := context.WithTimeout(jctx, 2*time.Hour)
+			claim, err := m.WaitClaim(claimCtx, site.ID, ClaimScheduled)
+			cancelClaim()
 			if err != nil {
 				logger.Error("scheduler: backup not started for site %s, waiting for the site was cut short: %v", site.Name, err)
 				_ = db.SetBackupError(m.db, site.ID, err.Error())
@@ -145,6 +145,19 @@ func (m *Manager) runScheduledBackups(ctx context.Context) {
 			}
 			defer claim.Release()
 
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-jctx.Done():
+				return
+			}
+			if jctx.Err() != nil {
+				return
+			}
+
+			// Each backup gets its full timeout after waiting for a slot.
+			bCtx, cancel := context.WithTimeout(jctx, 2*time.Hour)
+			defer cancel()
 			if _, err := m.Backup(bCtx, site, "scheduled"); err != nil {
 				logger.Error("scheduler: backup failed for site %s: %v", site.Name, err)
 				_ = db.SetBackupError(m.db, site.ID, err.Error())

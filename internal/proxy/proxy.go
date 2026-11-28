@@ -468,11 +468,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		startIdx := rpPool.NextIndex()
 
-		// a failed first attempt has already consumed r.Body, so the cascade
-		// replays from a buffer. Over the cap the body is left streaming and
-		// no failover is attempted — a single try is better than sending a
-		// truncated payload to a second upstream.
-		replayable, body := bufferReplayBody(r)
+		// A single upstream can use the body directly. A cascade buffers only
+		// when failover might need to replay the same request.
+		replayable := r.Body == nil || r.Body == http.NoBody || replayableMethod(r.Method)
+		var body []byte
+		if rpPool.Len() > 1 {
+			replayable, body = bufferReplayBody(r)
+		}
 
 		// first attempt
 		first := rpPool.At(startIdx)
@@ -794,9 +796,7 @@ func (p *Proxy) getOrCreateProxy(port int) *httputil.ReverseProxy {
 	// fire up the proxy
 	rp := &httputil.ReverseProxy{
 		Transport: tr,
-		// FlushInterval of -1 enables immediate flush for streaming/chunked responses;
-		// without this the proxy buffers until upstream closes, adding perceived latency
-		FlushInterval: -1,
+		// The standard proxy still flushes SSE and unknown-length streams immediately.
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
 			req.Out.Host = req.In.Host

@@ -192,8 +192,7 @@ func newReverseProxy(target *url.URL, transport *http.Transport, passHost bool, 
 
 	// return the proxy
 	return &httputil.ReverseProxy{
-		Transport:     transport,
-		FlushInterval: -1, // flush immediately for streaming responses — see getOrCreateProxy
+		Transport: transport,
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
 
