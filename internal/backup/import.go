@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -54,55 +55,76 @@ func (m *Manager) ImportRestore(ctx context.Context, targetSite *models.Site, ar
 	// setup the site path
 	siteDir := filepath.Join(m.appPath, "sites", targetSite.Name)
 
-	// enable maintenance mode before touching any site data
-	if err := m.enableMaintenance(ctx, targetSite, siteDir); err != nil {
-		return fmt.Errorf("ImportRestore: enable maintenance: %w", err)
+	restore, err := newSiteRestore(siteDir)
+	if err != nil {
+		return err
 	}
+	// Before maintenance starts, errors only affect private staging files.
+	preparing := true
 	defer func() {
-		if err := m.disableMaintenance(ctx, targetSite, siteDir); err != nil {
-			logger.Error("ImportRestore: disable maintenance for site %s: %v", targetSite.Name, err)
+		if preparing {
+			restore.root.Close()
+			os.RemoveAll(restore.dir)
 		}
 	}()
 
-	// extract the archive to a temp directory
-	tmpDir, err := os.MkdirTemp(resticTmpDir, "podnest-import-*")
-	if err != nil {
-		return fmt.Errorf("ImportRestore: create temp dir: %w", err)
+	tmpDir := filepath.Join(restore.dir, "archive")
+	if err := os.Mkdir(tmpDir, 0700); err != nil {
+		return err
 	}
-	defer os.RemoveAll(tmpDir)
 	if err := extractArchive(archivePath, tmpDir); err != nil {
 		return fmt.Errorf("ImportRestore: extract: %w", err)
 	}
-
-	// clear the web root so the archive cannot merge into a previous occupant
-	if err := wipeHTMLRoot(siteDir); err != nil {
-		return fmt.Errorf("ImportRestore: wipe html: %w", err)
+	stagedHTML := filepath.Join(tmpDir, "html")
+	info, err := os.Lstat(stagedHTML)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("ImportRestore: archive has no html directory")
 	}
-
-	// copy extracted files into the site directory, excluding .env and db_dump.sql
-	if err := importFiles(tmpDir, siteDir); err != nil {
-		return fmt.Errorf("ImportRestore: import files: %w", err)
-	}
-
-	// reapply correct ownership after the file copy
-	m.fixPostRestorePerms(siteDir, targetSite.ID)
-
-	// the archive's wp-config wins for prefix, multisite and custom defines —
-	// only this pod's own connection details and salts are replaced
-	wpCfgPath := filepath.Join(siteDir, "html", "wp-config.php")
+	configImported := false
 	if targetSite.SiteType == models.SiteTypeWordPress {
-		if err := m.rewriteWPConfig(wpCfgPath, siteDir); err != nil {
-			logger.Error("ImportRestore: rewrite wp-config for site %s: %v", targetSite.Name, err)
+		if _, err := os.Lstat(filepath.Join(stagedHTML, "wp-config.php")); err == nil {
+			if err := m.rewriteWPConfig(tmpDir, siteDir); err != nil {
+				return fmt.Errorf("ImportRestore: rewrite wp-config: %w", err)
+			}
+			configImported = true
+		} else if !os.IsNotExist(err) {
+			return err
 		}
 	}
+	m.prepareStagedHTML(stagedHTML, targetSite.ID)
 
-	// restore the database if a dump is present and the site type has a database
-	dbDump := filepath.Join(tmpDir, "db_dump.sql")
-	if _, err := os.Stat(dbDump); err == nil {
-		if modules.TypeModule(targetSite.SiteType).HasDatabase() {
-			if err := m.importDB(ctx, targetSite, dbDump, siteDir); err != nil {
-				return fmt.Errorf("ImportRestore: import db: %w", err)
+	stagedSQL := filepath.Join(restore.dir, "incoming.sql")
+	hasDump := false
+	if modules.TypeModule(targetSite.SiteType).HasDatabase() {
+		dump, openErr := openArchive(filepath.Join(tmpDir, "db_dump.sql"))
+		if openErr == nil {
+			hasDump = true
+			stageErr := stageUploadedSQL(dump, stagedSQL, siteDir)
+			dump.Close()
+			if stageErr != nil {
+				return fmt.Errorf("ImportRestore: stage database: %w", stageErr)
 			}
+		} else if !errors.Is(openErr, os.ErrNotExist) {
+			return openErr
+		}
+	}
+	if err := m.startSiteRestore(ctx, targetSite, siteDir); err != nil {
+		return fmt.Errorf("ImportRestore: enable maintenance: %w", err)
+	}
+	preparing = false
+	defer m.finishSiteRestore(ctx, targetSite, siteDir, restore, &err)
+	if hasDump {
+		if err := m.saveRestoreDatabase(ctx, targetSite, restore); err != nil {
+			return fmt.Errorf("ImportRestore: save previous database: %w", err)
+		}
+	}
+	if err := restore.replaceHTML(stagedHTML, true); err != nil {
+		return fmt.Errorf("ImportRestore: replace html: %w", err)
+	}
+	wpCfgPath := filepath.Join(siteDir, "html", "wp-config.php")
+	if hasDump {
+		if err := m.applyStagedSQL(ctx, targetSite, siteDir, stagedSQL, restore, true, false); err != nil {
+			return fmt.Errorf("ImportRestore: import db: %w", err)
 		}
 	}
 
@@ -134,10 +156,19 @@ func (m *Manager) ImportRestore(ctx context.Context, targetSite *models.Site, ar
 			// replace throughout the DB, then repoint multisite at the new domain
 			toDomain := targetDomains[0].Domain
 			if fromDomain != "" && fromDomain != toDomain {
+				if !hasDump {
+					if err := m.saveRestoreDatabase(ctx, targetSite, restore); err != nil {
+						return fmt.Errorf("ImportRestore: save previous database: %w", err)
+					}
+				}
+				restore.database = true
 				if err := m.wpSearchReplace(ctx, targetSite, fromDomain, toDomain); err != nil {
-					logger.Error("ImportRestore: search-replace failed for site %s: %v", targetSite.Name, err)
-				} else if err := rewriteWPConfigDomain(siteDir, toDomain); err != nil {
-					logger.Error("ImportRestore: rewrite DOMAIN_CURRENT_SITE for site %s: %v", targetSite.Name, err)
+					return fmt.Errorf("ImportRestore: search-replace: %w", err)
+				}
+				if configImported {
+					if err := rewriteWPConfigDomain(siteDir, toDomain); err != nil {
+						return fmt.Errorf("ImportRestore: rewrite DOMAIN_CURRENT_SITE: %w", err)
+					}
 				}
 			}
 		}
@@ -158,95 +189,6 @@ func (m *Manager) ImportRestore(ctx context.Context, targetSite *models.Site, ar
 	return nil
 }
 
-// importFiles copies the extracted archive contents into siteDir, skipping
-// .env (target site credentials are preserved) and db_dump.sql (handled separately)
-func importFiles(srcDir, siteDir string) error {
-
-	// every destination resolves inside siteDir — the site owner can plant
-	// symlinks in its own directories, so no write may follow one out of the site
-	root, err := os.OpenRoot(siteDir)
-	if err != nil {
-		return fmt.Errorf("importFiles: open %s: %w", siteDir, err)
-	}
-	defer root.Close()
-
-	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		// get the path relative to the source directory for clean destination paths
-		rel, err := filepath.Rel(srcDir, path)
-		if err != nil {
-			return fmt.Errorf("importFiles: rel path: %w", err)
-		}
-
-		// skip the root itself
-		if rel == "." {
-			return nil
-		}
-
-		// never overwrite the target site's credentials or import the raw dump
-		if rel == ".env" || rel == "db_dump.sql" || rel == "manifest.json" ||
-			rel == "html/web.config" || rel == "html/.env" {
-			return nil
-		}
-
-		// preserved target files in the web root are never overwritten — except
-		// wp-config.php, where the archive's copy wins so its table prefix and
-		// custom defines carry over; rewriteWPConfig repoints its connection
-		if dir, base := filepath.Split(rel); filepath.Clean(dir) == "html" && base != "wp-config.php" && htmlPreserved(base) {
-			return nil
-		}
-
-		// rendered configs belong to the target site — the source's carry its own
-		// listen port and php-fpm pool user
-		if rel == "nginx" || rel == "php-fpm" ||
-			strings.HasPrefix(rel, "nginx"+string(os.PathSeparator)) ||
-			strings.HasPrefix(rel, "php-fpm"+string(os.PathSeparator)) {
-			if info.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		// if it's a directory, create it and move on; we'll set permissions on the whole tree at the end
-		if info.IsDir() {
-			return root.MkdirAll(rel, 0755)
-		}
-		if err := root.MkdirAll(filepath.Dir(rel), 0755); err != nil {
-			return fmt.Errorf("importFiles: mkdir %s: %w", rel, err)
-		}
-
-		// a symlink already at the destination is replaced, never written through
-		if fi, err := root.Lstat(rel); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			if err := root.Remove(rel); err != nil {
-				return fmt.Errorf("importFiles: remove link %s: %w", rel, err)
-			}
-		}
-
-		// copy regular file contents into the destination path
-		src, err := os.Open(path)
-		if err != nil {
-			return fmt.Errorf("importFiles: open %s: %w", rel, err)
-		}
-		defer src.Close()
-
-		// create the destination file with the same permissions as the source
-		dst, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
-		if err != nil {
-			return fmt.Errorf("importFiles: create %s: %w", rel, err)
-		}
-		defer dst.Close()
-
-		// copy the file contents
-		if _, err := io.Copy(dst, src); err != nil {
-			return fmt.Errorf("importFiles: copy %s: %w", rel, err)
-		}
-		return nil
-	})
-}
-
 // htmlPreserved reports whether a name directly inside html/ belongs to the
 // target site and must survive an import untouched
 func htmlPreserved(name string) bool {
@@ -257,61 +199,6 @@ func htmlPreserved(name string) bool {
 
 	// nginx includes /var/www/html/.nginx.conf* as a glob
 	return strings.HasPrefix(name, ".nginx.conf")
-}
-
-// wipeHTMLRoot empties the site's web root ahead of an import, keeping only the
-// target's own files so the archive never merges into a previous occupant
-func wipeHTMLRoot(siteDir string) error {
-	htmlDir := filepath.Join(siteDir, "html")
-
-	entries, err := os.ReadDir(htmlDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("wipeHTMLRoot: read %s: %w", htmlDir, err)
-	}
-
-	// remove every entry that is not on the preserve list; a failure mid-tree
-	// must not abort, or the web root is left half-destroyed
-	var failed []string
-	for _, e := range entries {
-		// only a regular file is preserved — a link or directory under a
-		// preserved name would otherwise survive and redirect the overlay
-		if htmlPreserved(e.Name()) && e.Type().IsRegular() {
-			continue
-		}
-
-		target := filepath.Join(htmlDir, e.Name())
-		if err := os.RemoveAll(target); err == nil {
-			continue
-		}
-
-		// retry once after loosening the tree, then give up on this entry
-		_ = filepath.Walk(target, func(p string, info os.FileInfo, err error) error {
-			if err != nil {
-				return nil
-			}
-			if info.IsDir() {
-				_ = os.Chmod(p, 0o755)
-			}
-			return nil
-		})
-		if err := os.RemoveAll(target); err != nil {
-			logger.Warn("wipeHTMLRoot: remove %s: %v", e.Name(), err)
-			failed = append(failed, e.Name())
-		}
-	}
-
-	// leftovers are reported, not fatal — the overlay still needs to run
-	if len(failed) > 0 {
-		logger.Warn("wipeHTMLRoot: %d entries could not be removed from %s: %s",
-			len(failed), htmlDir, strings.Join(failed, ", "))
-		return nil
-	}
-
-	logger.Debug("wipeHTMLRoot: cleared %s", htmlDir)
-	return nil
 }
 
 // wpConstPattern matches a wp-config.php constant in either the guarded
@@ -352,8 +239,8 @@ func wpSalt() (string, error) {
 // rewriteWPConfig points the imported wp-config.php at the target pod's own
 // database and Redis and regenerates its keys and salts. Everything else the
 // archive carried — table prefix, multisite constants, custom defines — stands.
-func (m *Manager) rewriteWPConfig(wpCfgPath, siteDir string) error {
-	raw, err := fileutil.ReadFile(siteDir, filepath.Join("html", "wp-config.php"))
+func (m *Manager) rewriteWPConfig(stagedSiteDir, siteDir string) error {
+	raw, err := fileutil.ReadFile(stagedSiteDir, filepath.Join("html", "wp-config.php"))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -396,11 +283,11 @@ func (m *Manager) rewriteWPConfig(wpCfgPath, siteDir string) error {
 		src = setWPConst(src, name, s)
 	}
 
-	if err := fileutil.WriteFile(siteDir, filepath.Join("html", "wp-config.php"), src, 0640); err != nil {
+	if err := fileutil.WriteFile(stagedSiteDir, filepath.Join("html", "wp-config.php"), src, 0640); err != nil {
 		return fmt.Errorf("rewriteWPConfig: write: %w", err)
 	}
 
-	logger.Debug("rewriteWPConfig: connection constants rewritten in %s", wpCfgPath)
+	logger.Debug("rewriteWPConfig: connection constants rewritten in %s", stagedSiteDir)
 	return nil
 }
 
@@ -475,6 +362,10 @@ func (m *Manager) wpSourceDomain(ctx context.Context, site *models.Site, siteDir
 // clearDatabase drops every table, view and routine in the target schema so an
 // import lands on an empty database. The database itself and its grants stay.
 func (m *Manager) clearDatabase(ctx context.Context, site *models.Site, dbName, rootPass string) error {
+	return m.clearSchema(ctx, site, dbName, rootPass, false)
+}
+
+func (m *Manager) clearSchema(ctx context.Context, site *models.Site, dbName, rootPass string, clearEvents bool) error {
 
 	dbContainer := podman.ContainerName(site.Name, "db")
 
@@ -521,8 +412,19 @@ func (m *Manager) clearDatabase(ctx context.Context, site *models.Site, dbName, 
 		return err
 	}
 
+	var events [][]string
+	if clearEvents {
+		events, err = query(fmt.Sprintf(
+			"SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA='%s'",
+			strings.ReplaceAll(dbName, "'", "''"),
+		))
+		if err != nil {
+			return err
+		}
+	}
+
 	// nothing to do on a fresh site
-	if len(tables) == 0 && len(routines) == 0 {
+	if len(tables) == 0 && len(routines) == 0 && len(events) == 0 {
 		logger.Debug("clearDatabase: %s is already empty", dbName)
 		return nil
 	}
@@ -554,6 +456,11 @@ func (m *Manager) clearDatabase(ctx context.Context, site *models.Site, dbName, 
 			kind = "FUNCTION"
 		}
 		fmt.Fprintf(&sb, "DROP %s IF EXISTS %s;\n", kind, ident(r[0]))
+	}
+	for _, event := range events {
+		if len(event) > 0 {
+			fmt.Fprintf(&sb, "DROP EVENT IF EXISTS %s;\n", ident(event[0]))
+		}
 	}
 	fmt.Fprint(&sb, "SET FOREIGN_KEY_CHECKS=1;\n")
 
@@ -597,100 +504,23 @@ func (m *Manager) clearDatabase(ctx context.Context, site *models.Site, dbName, 
 	return nil
 }
 
-// importDB clears the target site's database, then loads db_dump.sql into it
-// with USE / CREATE DATABASE statements rewritten to match the target site name
+// importDB loads a site-to-site push using the destination site account.
 func (m *Manager) importDB(ctx context.Context, site *models.Site, dumpPath, siteDir string) error {
-	rootPass, err := readEnvValue(filepath.Join(siteDir, ".env"), "DB_ROOT_PASS")
+	src, err := os.Open(dumpPath)
 	if err != nil {
-		return fmt.Errorf("importDB: DB_ROOT_PASS: %w", err)
-	}
-	dbName, err := readEnvValue(filepath.Join(siteDir, ".env"), "DB_NAME")
-	if err != nil {
-		return fmt.Errorf("importDB: DB_NAME: %w", err)
-	}
-
-	// the target must be empty or the archive merges into whatever was there
-	if err := m.clearDatabase(ctx, site, dbName, rootPass); err != nil {
 		return err
 	}
-
-	f, err := os.Open(dumpPath)
+	defer src.Close()
+	dir, err := os.MkdirTemp(siteDir, ".push-sql-")
 	if err != nil {
-		return fmt.Errorf("importDB: open dump: %w", err)
+		return err
 	}
-	defer f.Close()
-
-	if err := m.loadDBDump(ctx, site, f, dbName, rootPass); err != nil {
-		return fmt.Errorf("importDB: %w", err)
+	defer os.RemoveAll(dir)
+	staged := filepath.Join(dir, "incoming.sql")
+	if err := stageUploadedSQL(src, staged, siteDir); err != nil {
+		return err
 	}
-
-	logger.Debug("importDB: DB imported for site %s", site.Name)
-	return nil
-}
-
-// loadDBDump rewrites the dump read from src to target dbName and pipes it into
-// the site's MariaDB container. Existing tables are left in place; callers
-// clear the schema first when the load must not merge.
-func (m *Manager) loadDBDump(ctx context.Context, site *models.Site, src io.Reader, dbName, rootPass string) error {
-
-	// a compressed dump can expand far beyond its upload size, so the rewritten
-	// copy is charged against the free space on the temp filesystem
-	budget, err := newExtractBudget(os.TempDir())
-	if err != nil {
-		return fmt.Errorf("loadDBDump: %w", err)
-	}
-
-	// rewrite the dump to a temp file with corrected db references
-	rewritten, err := os.CreateTemp("", "podnest-import-db-*.sql")
-	if err != nil {
-		return fmt.Errorf("loadDBDump: create temp: %w", err)
-	}
-	defer os.Remove(rewritten.Name())
-
-	if err := rewriteDBDump(src, budgetWriter{w: rewritten, b: budget}, dbName); err != nil {
-		rewritten.Close()
-		return fmt.Errorf("loadDBDump: rewrite: %w", err)
-	}
-	rewritten.Close()
-
-	// get the database container name
-	dbContainer := podman.ContainerName(site.Name, "db")
-
-	// ensure no stale directory exists at the import path inside the container
-	cleanCmd := exec.CommandContext(ctx, "podman",
-		"exec", dbContainer, "rm", "-rf", "/tmp/podnest-import.sql",
-	)
-	cleanCmd.Env = append(os.Environ(), "CONTAINER_HOST=unix://"+m.podmanSock)
-	_ = cleanCmd.Run()
-
-	// copy the rewritten dump into the container
-	cpCmd := exec.CommandContext(ctx, "podman",
-		"cp", rewritten.Name(), dbContainer+":/tmp/podnest-import.sql",
-	)
-	cpCmd.Env = append(os.Environ(), "CONTAINER_HOST=unix://"+m.podmanSock)
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("loadDBDump: podman cp: %w — %s", err, string(out))
-	}
-
-	// run the import inside the container
-	mysqlCmd := exec.CommandContext(ctx, "podman",
-		"exec", "-e", "MYSQL_PWD", dbContainer,
-		"sh", "-c",
-		// the schema name is a positional arg, never interpolated into the script
-		`mariadb -uroot "$1" < /tmp/podnest-import.sql && rm /tmp/podnest-import.sql`,
-		"sh",
-		dbName,
-	)
-	mysqlCmd.Env = append(os.Environ(), "CONTAINER_HOST=unix://"+m.podmanSock, "MYSQL_PWD="+rootPass)
-
-	var mysqlStderr bytes.Buffer
-	mysqlCmd.Stderr = &mysqlStderr
-	if err := mysqlCmd.Run(); err != nil {
-		return fmt.Errorf("loadDBDump: mariadb: %w — %s", err, mysqlStderr.String())
-	}
-
-	logger.Debug("loadDBDump: dump loaded into %s for site %s", dbName, site.Name)
-	return nil
+	return m.applyStagedSQL(ctx, site, siteDir, staged, &siteRestore{}, true, false)
 }
 
 // rewriteDBDump copies src to dst, replacing USE / CREATE DATABASE statements

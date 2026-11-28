@@ -304,10 +304,10 @@ func (m *Manager) disableMaintenance(ctx context.Context, site *models.Site, sit
 
 	// remove the maintenance nginx conf and page; a missing file is not an error
 	if err := fileutil.Remove(siteDir, filepath.Join("nginx", "conf.d", maintConfName)); err != nil {
-		logger.Warn("disableMaintenance: remove conf: %v", err)
+		return fmt.Errorf("disableMaintenance: remove conf: %w", err)
 	}
 	if err := fileutil.Remove(siteDir, filepath.Join("html", maintHTMLName)); err != nil {
-		logger.Warn("disableMaintenance: remove html: %v", err)
+		return fmt.Errorf("disableMaintenance: remove html: %w", err)
 	}
 
 	// reload nginx to apply the config change
@@ -322,37 +322,16 @@ func (m *Manager) disableMaintenance(ctx context.Context, site *models.Site, sit
 // nginxReload sends nginx -s reload inside the site's nginx container
 func (m *Manager) nginxReload(ctx context.Context, siteName string) error {
 
-	// the nginx container name is deterministic based on the site name and module type
-	containerName := podman.ContainerName(siteName, "nginx")
-
-	// create an exec instance for the reload command; we can detach immediately since we don't need to wait for it to finish
-	var execResp struct {
-		ID string `json:"Id"`
+	container := podman.ContainerName(siteName, "nginx")
+	for _, cmd := range [][]string{{"nginx", "-t"}, {"nginx", "-s", "reload"}} {
+		result, err := m.podman.ExecCapture(ctx, container, "", cmd)
+		if err != nil {
+			return err
+		}
+		if result.ExitCode != 0 {
+			return fmt.Errorf("%s: exit %d", strings.Join(cmd, " "), result.ExitCode)
+		}
 	}
-	spec := map[string]any{
-		"AttachStdout": false,
-		"AttachStderr": false,
-		"Detach":       true,
-		"Cmd":          []string{"nginx", "-s", "reload"},
-	}
-
-	// POST to the podman API
-	if err := m.podman.PostJSON(ctx,
-		"/v4.0.0/libpod/containers/"+containerName+"/exec",
-		spec, &execResp,
-	); err != nil {
-		return fmt.Errorf("nginxReload: create exec: %w", err)
-	}
-
-	// start the exec instance we just created
-	if err := m.podman.PostJSON(ctx,
-		"/v4.0.0/libpod/exec/"+execResp.ID+"/start",
-		map[string]any{"Detach": true}, nil,
-	); err != nil {
-		return fmt.Errorf("nginxReload: start exec: %w", err)
-	}
-
-	logger.Debug("nginxReload: sent reload to %s", containerName)
 	return nil
 }
 

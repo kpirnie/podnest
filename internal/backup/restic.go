@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -313,8 +314,7 @@ func (m *Manager) backupDB(ctx context.Context, site *models.Site, repoPath stri
 		"exec", "--user=mysql", "-e", "MYSQL_PWD", dbContainer,
 		"sh", "-c",
 		// the schema name is a positional arg, never interpolated into the script
-		`mysqldump -uroot --single-transaction --quick --routines "$1" 2>/dev/null || `+
-			`mariadb-dump -uroot --single-transaction --quick --routines "$1"`,
+		`dump=mariadb-dump; command -v "$dump" >/dev/null || dump=mysqldump; exec "$dump" -uroot --single-transaction --quick --routines "$1"`,
 		"sh",
 		dbName,
 	)
@@ -358,7 +358,7 @@ func (m *Manager) backupDB(ctx context.Context, site *models.Site, repoPath stri
 
 // Restore restores a site from the snapshot identified by the given Backup
 // record. Nginx serves the maintenance page for the duration.
-func (m *Manager) Restore(ctx context.Context, site *models.Site, backup *models.Backup) error {
+func (m *Manager) Restore(ctx context.Context, site *models.Site, backup *models.Backup) (err error) {
 
 	// look up the repo for this site; we need the password and repo type to know
 	repo, err := db.GetBackupRepo(m.db, site.ID)
@@ -394,29 +394,65 @@ func (m *Manager) Restore(ctx context.Context, site *models.Site, backup *models
 	// setup the site directory string
 	siteDir := filepath.Join(m.appPath, "sites", site.Name)
 
-	// enable maintenance mode before touching any site data
-	if err := m.enableMaintenance(ctx, site, siteDir); err != nil {
-		return fmt.Errorf("restore: enable maintenance: %w", err)
+	restore, err := newSiteRestore(siteDir)
+	if err != nil {
+		return err
 	}
-
-	// always lift maintenance mode on exit, even on error
+	preparing := true
 	defer func() {
-		if err := m.disableMaintenance(ctx, site, siteDir); err != nil {
-			logger.Error("Restore: disable maintenance for site %s: %v", site.Name, err)
+		if preparing {
+			restore.root.Close()
+			os.RemoveAll(restore.dir)
 		}
 	}()
 
-	// restore the files
-	if err := m.restoreFiles(ctx, repoPath, env, backup.SnapshotID, siteDir); err != nil {
-		return fmt.Errorf("restore files: %w", err)
+	fileSnapshot, err := m.findSnapshot(ctx, repoPath, env, backup.SnapshotID, "files")
+	if err != nil {
+		return err
+	}
+	source := filepath.Join(siteDir, "html")
+	target := filepath.Join(restore.dir, "snapshot")
+	cmd := exec.CommandContext(ctx, resticBin, "-r", repoPath, "restore", fileSnapshot, "--target", target, "--include", source, "--verify")
+	cmd.Env = env
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("stage Restic files: %w", err)
+	}
+	stagedHTML := filepath.Join(target, source)
+	if info, err := os.Lstat(stagedHTML); err != nil || !info.IsDir() {
+		return fmt.Errorf("snapshot does not contain the site's html directory")
 	}
 
-	// reapply correct ownership — restic restores files as root
-	m.fixPostRestorePerms(siteDir, site.ID)
+	m.prepareStagedHTML(stagedHTML, site.ID)
 
-	// restore the database
-	if err := m.restoreDB(ctx, site, repoPath, env, backup.SnapshotID, siteDir); err != nil {
-		return fmt.Errorf("restore db: %w", err)
+	stagedSQL := filepath.Join(restore.dir, "incoming.sql")
+	hasDB := modules.TypeModule(site.SiteType).HasDatabase()
+	if hasDB {
+		snapshot, err := m.findSnapshot(ctx, repoPath, env, backup.SnapshotID, "db")
+		if err != nil {
+			return err
+		}
+		if err := stageResticDB(ctx, repoPath, env, snapshot, stagedSQL); err != nil {
+			return err
+		}
+	}
+
+	if err := m.startSiteRestore(ctx, site, siteDir); err != nil {
+		return fmt.Errorf("restore: enable maintenance: %w", err)
+	}
+	preparing = false
+	defer m.finishSiteRestore(ctx, site, siteDir, restore, &err)
+	if hasDB {
+		if err := m.saveRestoreDatabase(ctx, site, restore); err != nil {
+			return fmt.Errorf("save previous database: %w", err)
+		}
+	}
+	if err := restore.replaceHTML(stagedHTML, false); err != nil {
+		return fmt.Errorf("replace html: %w", err)
+	}
+	if hasDB {
+		if err := m.applyStagedSQL(ctx, site, siteDir, stagedSQL, restore, true, true); err != nil {
+			return fmt.Errorf("restore database: %w", err)
+		}
 	}
 
 	m.notifySiteChanged(site.ID)
@@ -438,131 +474,22 @@ func (m *Manager) ImportError(siteID int64) string {
 	return ""
 }
 
-// restoreFiles runs restic restore for the file tree snapshot matching the tag
-func (m *Manager) restoreFiles(ctx context.Context, repoPath string, env []string, tag, siteDir string) error {
-
-	// find the snapshot ID for the file tree snapshot with the given tag
-	snapID, err := m.findSnapshot(ctx, repoPath, env, tag, "files")
+// stageResticDB reads the complete database snapshot before any live database is cleared.
+func stageResticDB(ctx context.Context, repoPath string, env []string, snapID, path string) error {
+	budget, err := newExtractBudget(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
-
-	// clear the web root so the snapshot cannot merge into what is there now
-	if err := wipeHTMLRoot(siteDir); err != nil {
-		return fmt.Errorf("restoreFiles: wipe html: %w", err)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
 	}
-
-	// setup the restore command
-	args := []string{
-		"-r", repoPath, "restore", snapID,
-		"--target", "/",
-		// exclude the nginx cache and the maintenance conf we injected
-		"--exclude", filepath.Join(siteDir, "nginx", "cache"),
-		"--exclude", filepath.Join(siteDir, "nginx", "conf.d", maintConfName),
-		// rendered configs are the target site's, never the snapshot's
-		"--exclude", filepath.Join(siteDir, "nginx"),
-		"--exclude", filepath.Join(siteDir, "php-fpm"),
-		// preserved target files in the web root are never overwritten
-		"--exclude", filepath.Join(siteDir, "html", ".nginx.conf*"),
-		"--exclude", filepath.Join(siteDir, "html", ".user.ini"),
-		"--exclude", filepath.Join(siteDir, "html", "web.config"),
-		"--exclude", filepath.Join(siteDir, "html", ".env"),
-		"--exclude", filepath.Join(siteDir, "html", maintHTMLName),
-		"--exclude", filepath.Join(siteDir, "html", "wp-config.php"),
-	}
-
-	// run the restic restore command
-	cmd := exec.CommandContext(ctx, resticBin, args...)
+	cmd := exec.CommandContext(ctx, resticBin, "-r", repoPath, "dump", snapID, "db_dump.sql")
 	cmd.Env = env
-
-	// capture stderr for error reporting
-	if out, err := cmd.CombinedOutput(); err != nil {
-		logger.Error("restoreFiles: restic restore: %v — %s", err, string(out))
-		return fmt.Errorf("restic restore: %w — %s", err, string(out))
+	cmd.Stdout = budgetWriter{w: f, b: budget}
+	if err := errors.Join(cmd.Run(), f.Close()); err != nil {
+		return fmt.Errorf("stage Restic database: %w", err)
 	}
-
-	logger.Debug("restoreFiles: restored files from snapshot %s", snapID)
-	return nil
-}
-
-// restoreDB streams the DB dump out of restic and pipes it into mysql inside
-// the MariaDB container via the podman exec CLI
-func (m *Manager) restoreDB(ctx context.Context, site *models.Site, repoPath string, env []string, tag, siteDir string) error {
-
-	// only sites with a MariaDB container need a DB restore
-	if !modules.TypeModule(site.SiteType).HasDatabase() {
-		return nil
-	}
-
-	// find the snapshot ID for the DB dump snapshot with the given tag
-	snapID, err := m.findSnapshot(ctx, repoPath, env, tag, "db")
-	if err != nil {
-		return err
-	}
-
-	return m.restoreDBSnapshot(ctx, site, repoPath, env, snapID, siteDir)
-}
-
-func (m *Manager) restoreDBSnapshot(ctx context.Context, site *models.Site, repoPath string, env []string, snapID, siteDir string) error {
-
-	// read DB credentials from the site's .env file
-	rootPass, err := readEnvValue(filepath.Join(siteDir, ".env"), "DB_ROOT_PASS")
-	if err != nil {
-		return fmt.Errorf("restoreDB: DB_ROOT_PASS: %w", err)
-	}
-	dbName, err := readEnvValue(filepath.Join(siteDir, ".env"), "DB_NAME")
-	if err != nil {
-		return fmt.Errorf("restoreDB: DB_NAME: %w", err)
-	}
-
-	// the target must be empty or the snapshot merges into whatever was there
-	if err := m.clearDatabase(ctx, site, dbName, rootPass); err != nil {
-		return err
-	}
-
-	// dump the SQL from restic into a temp file on the host
-	tmp, err := os.CreateTemp("", "podnest-restore-*.sql")
-	if err != nil {
-		return fmt.Errorf("restoreDB: create temp: %w", err)
-	}
-	defer os.Remove(tmp.Name())
-
-	// run restic dump to write the SQL to the temp file
-	dumpCmd := exec.CommandContext(ctx, resticBin, "-r", repoPath, "dump", snapID, "db_dump.sql")
-	dumpCmd.Env = env
-	dumpCmd.Stdout = tmp
-	if err := dumpCmd.Run(); err != nil {
-		tmp.Close()
-		return fmt.Errorf("restoreDB: restic dump: %w", err)
-	}
-	tmp.Close()
-
-	// copy the SQL file into the container
-	dbContainer := podman.ContainerName(site.Name, "db")
-	cpCmd := exec.CommandContext(ctx, "podman",
-		"cp", tmp.Name(), dbContainer+":/tmp/podnest-restore.sql",
-	)
-	cpCmd.Env = append(os.Environ(), "CONTAINER_HOST=unix://"+m.podmanSock)
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("restoreDB: podman cp: %w — %s", err, string(out))
-	}
-
-	// run mysql inside the container redirected from the copied file
-	mysqlCmd := exec.CommandContext(ctx, "podman",
-		"exec", "-e", "MYSQL_PWD", dbContainer,
-		"sh", "-c",
-		// the schema name is a positional arg, never interpolated into the script
-		`mariadb -uroot "$1" < /tmp/podnest-restore.sql && rm /tmp/podnest-restore.sql`,
-		"sh",
-		dbName,
-	)
-	mysqlCmd.Env = append(withoutInstanceKey(os.Environ()), "CONTAINER_HOST=unix://"+m.podmanSock, "MYSQL_PWD="+rootPass)
-
-	if err := mysqlCmd.Run(); err != nil {
-		return fmt.Errorf("restoreDB: mariadb: %w", err)
-	}
-
-	logger.Debug("restoreDB: DB restored for site %s from snapshot %s", site.Name, snapID)
 	return nil
 }
 

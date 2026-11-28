@@ -18,6 +18,7 @@ import (
 
 	"podnest/internal/config"
 	"podnest/internal/db"
+	"podnest/internal/logger"
 	"podnest/internal/models"
 	"podnest/internal/modules"
 	"podnest/internal/podman"
@@ -217,7 +218,7 @@ func (m *Manager) restoreDRRecord(ctx context.Context, s3 *s3Config, id, passwor
 	return errors.Join(err, saveErr)
 }
 
-func (m *Manager) restoreDRSite(ctx context.Context, s3 *s3Config, id, password string, site *models.Site, point drSitePoint, originalStatus int, rebuild DRRebuildSite) error {
+func (m *Manager) restoreDRSite(ctx context.Context, s3 *s3Config, id, password string, site *models.Site, point drSitePoint, originalStatus int, rebuild DRRebuildSite) (err error) {
 	siteType := modules.TypeModule(site.SiteType)
 	if siteType == nil {
 		return errors.New("site type is unavailable")
@@ -252,8 +253,28 @@ func (m *Manager) restoreDRSite(ctx context.Context, s3 *s3Config, id, password 
 		return err
 	}
 
-	// Only remove a previous incomplete attempt after the replacement files
-	// are available. A completed site is never selected by the restore loop.
+	previous, err := os.MkdirTemp(base, ".dr-previous-")
+	if err != nil {
+		return err
+	}
+	keepPrevious := false
+	defer func() {
+		if !keepPrevious {
+			if err := os.RemoveAll(previous); err != nil {
+				logger.Warn("DR cleanup of %s: %v", previous, err)
+			}
+		}
+	}()
+	stagedSQL := filepath.Join(previous, "incoming.sql")
+	if siteType.HasDatabase() {
+		if err := stageResticDB(ctx, repo, env, point.DB, stagedSQL); err != nil {
+			return err
+		}
+	}
+
+	// Keep the previous tree, including the database data, until recovery
+	// is complete. A failed replacement is detached before moving it back.
+
 	pod := podman.PodName(site.Name)
 	exists, err := m.podman.PodExists(ctx, pod)
 	if err != nil {
@@ -269,12 +290,47 @@ func (m *Manager) restoreDRSite(ctx context.Context, s3 *s3Config, id, password 
 		return err
 	}
 	defer root.Close()
-	if err := root.RemoveAll(site.Name); err != nil {
+	oldPath := filepath.Join(filepath.Base(previous), "site")
+	oldExists := false
+	if _, err := root.Lstat(site.Name); err == nil {
+		if err := root.Rename(site.Name, oldPath); err != nil {
+			return err
+		}
+		oldExists = true
+	} else if !os.IsNotExist(err) {
 		return err
 	}
+	installed := false
+	defer func() {
+		if err == nil {
+			return
+		}
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		var rollbackErr error
+		if installed {
+			exists, inspectErr := m.podman.PodExists(rollbackCtx, pod)
+			rollbackErr = inspectErr
+			if rollbackErr == nil && exists {
+				rollbackErr = m.podman.RemovePod(rollbackCtx, pod)
+			}
+			if rollbackErr == nil {
+				rollbackErr = root.Rename(site.Name, filepath.Join(filepath.Base(previous), "failed-site"))
+			}
+		}
+		if oldExists && rollbackErr == nil {
+			rollbackErr = root.Rename(oldPath, site.Name)
+		}
+		if rollbackErr != nil {
+			keepPrevious = true
+			err = errors.Join(err, fmt.Errorf("DR rollback failed; recovery files retained in %s: %w", previous, rollbackErr))
+		}
+	}()
 	if err := root.Rename(filepath.Base(dir), site.Name); err != nil {
 		return err
 	}
+	installed = true
+
 	siteDir := filepath.Join(base, site.Name)
 	m.fixPostRestorePerms(siteDir, site.ID)
 	if err := os.Chmod(siteDir, 0700); err != nil {
@@ -285,7 +341,7 @@ func (m *Manager) restoreDRSite(ctx context.Context, s3 *s3Config, id, password 
 		return err
 	}
 	if siteType.HasDatabase() {
-		if err := m.restoreDBSnapshot(ctx, site, repo, env, point.DB, siteDir); err != nil {
+		if err := m.applyStagedSQL(ctx, site, siteDir, stagedSQL, &siteRestore{}, true, true); err != nil {
 			return err
 		}
 	}

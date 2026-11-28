@@ -51,8 +51,7 @@ func (m *Manager) DumpDB(ctx context.Context, site *models.Site, w io.Writer) er
 		"exec", "--user=mysql", "-e", "MYSQL_PWD", dbContainer,
 		"sh", "-c",
 		// the schema name is a positional arg, never interpolated into the script
-		`mysqldump -uroot --single-transaction --quick --routines "$1" 2>/dev/null || `+
-			`mariadb-dump -uroot --single-transaction --quick --routines "$1"`,
+		`dump=mariadb-dump; command -v "$dump" >/dev/null || dump=mysqldump; exec "$dump" -uroot --single-transaction --quick --routines --events "$1"`,
 		"sh",
 		dbName,
 	)
@@ -75,6 +74,8 @@ func (m *Manager) DumpDB(ctx context.Context, site *models.Site, w io.Writer) er
 	// compress on the panel side so the DB container needs no compressor
 	gz := gzip.NewWriter(w)
 	if _, err := io.Copy(gz, stdout); err != nil {
+		stdout.Close()
+		_ = dumpCmd.Process.Kill()
 		dumpCmd.Wait()
 		return fmt.Errorf("DumpDB: stream: %w — dump_stderr: %s", err, dumpStderr.String())
 	}
@@ -139,16 +140,6 @@ func (m *Manager) ImportSQL(ctx context.Context, site *models.Site, dumpPath str
 
 	// read DB credentials from the site's .env file
 	siteDir := filepath.Join(m.appPath, "sites", site.Name)
-	envPath := filepath.Join(siteDir, ".env")
-	dbName, err := readEnvValue(envPath, "DB_NAME")
-	if err != nil {
-		return fmt.Errorf("ImportSQL: DB_NAME: %w", err)
-	}
-	rootPass, err := readEnvValue(envPath, "DB_ROOT_PASS")
-	if err != nil {
-		return fmt.Errorf("ImportSQL: DB_ROOT_PASS: %w", err)
-	}
-
 	// the import dir is writable by the site's SFTP user, so the dump is opened
 	// without following links and must be a regular file
 	f, err := openArchive(dumpPath)
@@ -167,22 +158,31 @@ func (m *Manager) ImportSQL(ctx context.Context, site *models.Site, dumpPath str
 		src = gz
 	}
 
-	// enable maintenance mode before touching the database
-	if err := m.enableMaintenance(ctx, site, siteDir); err != nil {
-		return fmt.Errorf("ImportSQL: enable maintenance: %w", err)
+	restore, err := newSiteRestore(siteDir)
+	if err != nil {
+		return err
 	}
+	preparing := true
 	defer func() {
-		if err := m.disableMaintenance(ctx, site, siteDir); err != nil {
-			logger.Error("ImportSQL: disable maintenance for site %s: %v", site.Name, err)
+		if preparing {
+			restore.root.Close()
+			os.RemoveAll(restore.dir)
 		}
 	}()
-
-	if wipe {
-		if err := m.clearDatabase(ctx, site, dbName, rootPass); err != nil {
-			return fmt.Errorf("ImportSQL: %w", err)
-		}
+	incoming := filepath.Join(restore.dir, "incoming.sql")
+	if err := stageUploadedSQL(src, incoming, siteDir); err != nil {
+		return fmt.Errorf("ImportSQL: stage database: %w", err)
 	}
-	if err := m.loadDBDump(ctx, site, src, dbName, rootPass); err != nil {
+	if err := m.startSiteRestore(ctx, site, siteDir); err != nil {
+		return fmt.Errorf("ImportSQL: enable maintenance: %w", err)
+	}
+	preparing = false
+	defer m.finishSiteRestore(ctx, site, siteDir, restore, &err)
+
+	if err := m.saveRestoreDatabase(ctx, site, restore); err != nil {
+		return fmt.Errorf("ImportSQL: save previous database: %w", err)
+	}
+	if err := m.applyStagedSQL(ctx, site, siteDir, incoming, restore, wipe, false); err != nil {
 		return fmt.Errorf("ImportSQL: %w", err)
 	}
 
