@@ -22,10 +22,11 @@ type PodHealth struct {
 // States come from the pod state watcher and stats from the background poller;
 // both are read by the WebSocket handler and resource watcher.
 type statsCache struct {
-	mu     sync.RWMutex
-	health map[string]PodHealth              // keyed by pod name
-	podOf  map[string]string                 // container name → pod name
-	stats  map[string][]podman.ContainerStat // keyed by pod name
+	mu             sync.RWMutex
+	health         map[string]PodHealth              // keyed by pod name
+	podOf          map[string]string                 // container name → pod name
+	stats          map[string][]podman.ContainerStat // keyed by pod name
+	statsSampledAt time.Time
 
 	// changed is closed and replaced on every state update, waking streams
 	changed chan struct{}
@@ -80,9 +81,10 @@ func (c *statsCache) getHealth(podName string) (PodHealth, bool) {
 
 // setAllStats replaces the stats for every pod in one swap, so stopped pods
 // stop counting toward host usage.
-func (c *statsCache) setAllStats(stats map[string][]podman.ContainerStat) {
+func (c *statsCache) setAllStats(stats map[string][]podman.ContainerStat, sampledAt time.Time) {
 	c.mu.Lock()
 	c.stats = stats
+	c.statsSampledAt = sampledAt
 	c.mu.Unlock()
 }
 
@@ -94,10 +96,13 @@ func (c *statsCache) getStats(podName string) ([]podman.ContainerStat, bool) {
 	return s, ok
 }
 
-// allStats returns a snapshot of stats for all pods.
-func (c *statsCache) allStats() map[string][]podman.ContainerStat {
+// freshStats returns a snapshot for resource decisions when it is recent enough.
+func (c *statsCache) freshStats(maxAge time.Duration) map[string][]podman.ContainerStat {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if c.statsSampledAt.IsZero() || time.Since(c.statsSampledAt) > maxAge {
+		return nil
+	}
 	out := make(map[string][]podman.ContainerStat, len(c.stats))
 	for k, v := range c.stats {
 		out[k] = v

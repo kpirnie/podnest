@@ -764,11 +764,14 @@ func compressLogFile(src, dst, name string) error {
 	return dir.Sync()
 }
 
+const statsPollInterval = 10 * time.Second
+
 // pollStats samples resource usage for every running container in a single
 // Podman call and files it by pod in the shared statsCache for the resource
 // watcher. Fires immediately on startup then every 10 seconds.
 func (s *Server) pollStats() {
 	poll := func() {
+		sampledAt := time.Now()
 		all, err := s.podman.ContainerStats(s.ctx, nil)
 		if err != nil {
 			logger.Debug("pollStats: stats unavailable: %v", err)
@@ -783,11 +786,11 @@ func (s *Server) pollStats() {
 				byPod[pod] = append(byPod[pod], st)
 			}
 		}
-		s.stats.setAllStats(byPod)
+		s.stats.setAllStats(byPod, sampledAt)
 	}
 
 	poll()
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(statsPollInterval)
 	defer ticker.Stop()
 	for s.tick(ticker) {
 		poll()

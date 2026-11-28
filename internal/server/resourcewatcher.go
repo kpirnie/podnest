@@ -112,8 +112,9 @@ func (s *Server) resourceWatcher() {
 		reserveMB := int64(ramReserveGB * 1024)
 		logger.Debug("resourceWatcher: totalMB=%d availableMB=%d reserveMB=%d", totalMB, availableMB, reserveMB)
 
-		// sum memory usage across all running pods from the stats cache
-		allStats := s.stats.allStats()
+		// Use recent stats for pod attribution and throttling. Host memory
+		// alerts still use the live meminfo reading when stats are unavailable.
+		allStats := s.stats.freshStats(3 * statsPollInterval)
 		var totalUsedMB int64
 		podUsage := make(map[string]int64)
 
