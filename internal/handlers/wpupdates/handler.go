@@ -21,10 +21,11 @@ import (
 
 // Handler handles per-site WordPress update API routes.
 type Handler struct {
-	DB       *sql.DB
-	AppPath  string
-	WPUpdate *wpupdate.Manager
-	Resolve  modules.SiteResolver
+	DB             *sql.DB
+	AppPath        string
+	WPUpdate       *wpupdate.Manager
+	Resolve        modules.SiteResolver
+	SiteRecovering func(int64) bool
 }
 
 var upgrader = websocket.Upgrader{
@@ -118,6 +119,11 @@ func (h *Handler) apiCheckNow(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) apiRunUpdates(w http.ResponseWriter, r *http.Request) {
 	site, ok := h.resolveWP(w, r)
 	if !ok {
+		return
+	}
+
+	if h.SiteRecovering(site.ID) {
+		apiutil.ErrorMsg(w, http.StatusConflict, "site recovery is active")
 		return
 	}
 

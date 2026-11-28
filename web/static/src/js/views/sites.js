@@ -281,13 +281,20 @@ function siteListCard(site, allSites = []) {
                     <span uk-icon="icon: cloud-download;"></span>
                 </button>
                 ` : ""}
+                ${canDeleteSite(site) ? `
                 <button class="uk-button kp-btn-ghost kp-btn-sm kp-btn-recreate"
                         data-action="delete" data-id="${site.ID}"
                         uk-tooltip="Delete">
                     <span uk-icon="icon: trash;"></span>
                 </button>
+                ` : ""}
             </div>
         </div>`;
+}
+
+function canDeleteSite(site) {
+    const user = window.KP?.user;
+    return user?.role === 99 || (user?.id != null && Number(user.id) === Number(site.UID));
 }
 
 export function siteCard(site, allSites = []) {
@@ -323,7 +330,7 @@ export function siteCard(site, allSites = []) {
                 <div class="kp-site-actions-break"></div>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="recreate" data-id="${site.ID}" title="Recreate pod" uk-tooltip="Recreate the Pod"><span uk-icon="icon: cloud-download;"></span></button>
                 ` : ""}
-                <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="delete" data-id="${site.ID}" title="Delete" uk-tooltip="Delete the Site"><span uk-icon="icon: trash;"></span></button>
+                ${canDeleteSite(site) ? `<button class="uk-button kp-btn-ghost kp-btn-sm" data-action="delete" data-id="${site.ID}" title="Delete" uk-tooltip="Delete the Site"><span uk-icon="icon: trash;"></span></button>` : ""}
             </div>
         </div>`;
 }

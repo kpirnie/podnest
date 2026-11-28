@@ -174,7 +174,11 @@ func (s *Server) routes() http.Handler {
 	healthHandler.RegisterRoutes(api)
 
 	// wpcli
-	wpcliHandler := &wpcli.Handler{Podman: s.podman, Resolve: sitesHandler.ResolveSite}
+	wpcliHandler := &wpcli.Handler{
+		Podman:         s.podman,
+		Resolve:        sitesHandler.ResolveSite,
+		SiteRecovering: sitesHandler.SiteRecovering,
+	}
 	wpcliHandler.RegisterRoutes(api)
 
 	// pma
@@ -213,10 +217,11 @@ func (s *Server) routes() http.Handler {
 
 	// wordpress updates
 	wpUpdatesHandler := &wpupdateshandler.Handler{
-		DB:       s.cfg.DB,
-		AppPath:  s.cfg.AppPath,
-		WPUpdate: s.wpupdate,
-		Resolve:  sitesHandler.ResolveSite,
+		DB:             s.cfg.DB,
+		AppPath:        s.cfg.AppPath,
+		WPUpdate:       s.wpupdate,
+		Resolve:        sitesHandler.ResolveSite,
+		SiteRecovering: sitesHandler.SiteRecovering,
 	}
 	wpUpdatesHandler.RegisterRoutes(api)
 

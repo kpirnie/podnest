@@ -36,8 +36,9 @@ type WPCLIClient interface {
 
 // Handler handles WP-CLI WebSocket terminal routes.
 type Handler struct {
-	Podman  WPCLIClient
-	Resolve modules.SiteResolver
+	Podman         WPCLIClient
+	Resolve        modules.SiteResolver
+	SiteRecovering func(int64) bool
 }
 
 var upgrader = websocket.Upgrader{
@@ -61,6 +62,11 @@ func (h *Handler) apiWPCLI(w http.ResponseWriter, r *http.Request) {
 	}
 	if site.SiteType != models.SiteTypeWordPress {
 		apiutil.ErrorMsg(w, http.StatusBadRequest, "WP-CLI is only available for WordPress sites")
+		return
+	}
+
+	if h.SiteRecovering(site.ID) {
+		apiutil.ErrorMsg(w, http.StatusConflict, "site recovery is active")
 		return
 	}
 
@@ -88,6 +94,12 @@ func (h *Handler) apiWPCLI(w http.ResponseWriter, r *http.Request) {
 	cmd := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(payload.Command), "wp "))
 	if cmd == "" {
 		conn.WriteMessage(websocket.TextMessage, []byte("[error] empty command"))
+		return
+	}
+
+	// A socket can wait for input while recovery starts.
+	if h.SiteRecovering(site.ID) {
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("[error] site recovery is active"))
 		return
 	}
 

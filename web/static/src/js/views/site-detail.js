@@ -501,7 +501,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
     document.getElementById("sd-recreate").addEventListener("click", async () => {
         showProgressModal("Recreating Pod", "Recreating containers for this site...");
         try {
-            await api.post(`/sites/${id}/recreate`, { prune: true });
+            await api.post(`/sites/${id}/recreate`, { prune: window.KP?.user?.role === 99 });
             hideProgressModal();
             toast.success("Pod recreated");
             if (!signal.aborted) router.go("site-detail", { id });

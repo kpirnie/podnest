@@ -166,7 +166,7 @@ func (h *Handler) ResolveSite(w http.ResponseWriter, r *http.Request) (*models.S
 	}
 
 	if r.Method != http.MethodGet && r.Method != http.MethodHead &&
-		h.Backup != nil && h.Backup.IsDRSiteRestoring(site.ID) {
+		h.SiteRecovering(site.ID) {
 		apiutil.ErrorMsg(w, http.StatusConflict, "site recovery is active")
 		return nil, false
 	}
@@ -174,6 +174,11 @@ func (h *Handler) ResolveSite(w http.ResponseWriter, r *http.Request) (*models.S
 	// log the resolved site for debugging purposes and return it
 	logger.Debug("resolved site %d: %s", site.ID, site.Name)
 	return site, true
+}
+
+// SiteRecovering reports whether disaster recovery currently owns the site.
+func (h *Handler) SiteRecovering(siteID int64) bool {
+	return h.Backup != nil && h.Backup.IsDRSiteRestoring(siteID)
 }
 
 // apiListSites returns a list of sites accessible to the authenticated user.
@@ -712,6 +717,12 @@ func (h *Handler) apiDeleteSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	user := auth.UserFromContext(r.Context())
+	if user.Role != models.RoleAdmin && site.UID != user.ID {
+		apiutil.ErrorMsg(w, http.StatusForbidden, "only the site owner or an administrator can delete this site")
+		return
+	}
+
 	// log the deletion action and prepare the context and site directory path for cleanup operations
 	log.Printf("Deleting site %s — stopping and removing pod", site.Name)
 	bgCtx := context.Background()
@@ -1061,7 +1072,10 @@ func (h *Handler) apiSiteRecreate(w http.ResponseWriter, r *http.Request) {
 
 	// rebuild the pod, mapping a bad site path to a client error and a pod
 	// that never came up to its own message
-	status, err := h.RecreateSite(context.Background(), site, recreateReq.InstallWordPress, recreateReq.Prune, false)
+	// Older clients send prune on every recreate. Keep the recreate available
+	// to site managers and restrict host-wide pruning to administrators.
+	prune := recreateReq.Prune && auth.UserFromContext(r.Context()).Role == models.RoleAdmin
+	status, err := h.RecreateSite(context.Background(), site, recreateReq.InstallWordPress, prune, false)
 	switch {
 	case errors.Is(err, fileutil.ErrPathEscape):
 		apiutil.Error(w, http.StatusBadRequest, err)

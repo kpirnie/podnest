@@ -93,7 +93,7 @@ document.addEventListener("click", async (e) => {
         case "recreate":
             showProgressModal("Recreating Pod", "Recreating containers for this site - this may take a few minutes...");
             try {
-                await api.post(`/sites/${id}/recreate`, { prune: true });
+                await api.post(`/sites/${id}/recreate`, { prune: window.KP?.user?.role === 99 });
                 hideProgressModal();
                 toast.success("Pod recreated");
                 router.go("sites");
@@ -115,7 +115,7 @@ document.addEventListener("kp:bulk-action", async (e) => {
     // recreate is destructive and slow — its own note, a long per-call ceiling, and a
     // prune flag so the server sweeps dangling images at the tail of each rebuild
     const message = action === "recreate" ? "Please hold while we update your Pods" : "Please wait...";
-    const body = action === "recreate" ? { prune: true } : undefined;
+    const body = action === "recreate" ? { prune: window.KP?.user?.role === 99 } : undefined;
     const timeout = action === "recreate" ? 20 * 60 * 1000 : undefined;
     showProgressModal(`${labels[action]} ${ids.length} Site${ids.length !== 1 ? "s" : ""}`, message);
 
@@ -167,10 +167,10 @@ async function deleteSite(id) {
 
     hideProgressModal();
 
-    // a site busy with another job is refused up front — show why instead of polling
-    if (resp?.status === 409) {
+    // Policy denials and job conflicts are final, so there is nothing to poll.
+    if (resp?.status === 403 || resp?.status === 409) {
         const j = await resp.json().catch(() => null);
-        toast.error(j?.error || "Site is busy — try again when its current job finishes");
+        toast.error(j?.error || (resp.status === 403 ? "Site deletion is forbidden" : "Site is busy — try again when its current job finishes"));
         return;
     }
 
