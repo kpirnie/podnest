@@ -15,6 +15,7 @@ function warning(status) {
     if (status.disabled) return ["Automatic disaster recovery is disabled.", "#disaster-recovery", "Disaster Recovery"];
     if (!status.key_enrolled) return ["Recovery key enrollment required", "#disaster-recovery", "Enroll recovery key"];
     if (status.result === "failed") return ["The latest disaster recovery run failed.", "#disaster-recovery", "View details"];
+    if (status.result === "warning") return ["The latest recovery point was published with warnings.", "#disaster-recovery", "View details"];
     if (!status.last_verified || status.last_verified.startsWith("0001")) {
         return ["A verified recovery point is missing.", "#disaster-recovery", "Disaster Recovery"];
     }
@@ -52,7 +53,7 @@ export async function viewDisasterRecovery(root, params, signal) {
     renderWarning(status);
     const lastVerified = status.last_verified && !status.last_verified.startsWith("0001")
         ? new Date(status.last_verified).toLocaleString() : "None";
-    const results = { running: "Running", failed: "Failed", succeeded: "Succeeded" };
+    const results = { running: "Running", failed: "Failed", succeeded: "Succeeded", warning: "Published with warnings" };
     if (signal?.aborted) return;
 
     root.innerHTML = `
@@ -64,7 +65,7 @@ export async function viewDisasterRecovery(root, params, signal) {
                 <div><dt>Latest run</dt><dd data-dr-result>${results[status.result] ?? "Pending"}</dd></div>
                 <div><dt>Last verified recovery point</dt><dd>${escapeHtml(lastVerified)}</dd></div>
             </dl>
-            ${status.error ? `<div class="uk-alert-danger uk-padding-small" role="alert"><div class="uk-text-break">${escapeHtml(status.error)}</div></div>` : ""}
+            ${status.error ? `<div class="${status.result === "warning" ? "uk-alert-warning" : "uk-alert-danger"} uk-padding-small" role="alert"><div class="uk-text-break">${escapeHtml(status.error)}</div></div>` : ""}
             ${status.s3_configured && !status.key_enrolled
                 ? `
                     <form class="uk-form-stacked uk-margin-small-bottom" id="kp-dr-enroll">

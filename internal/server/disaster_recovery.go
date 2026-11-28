@@ -146,9 +146,15 @@ func (s *Server) disasterRecoveryWorker() {
 		case <-s.ctx.Done():
 			return
 		case <-s.drRun:
-			s.runDisasterRecovery()
+			if s.runDisasterRecovery() {
+				// The verified manual point satisfies schedule times through this run.
+				last = time.Now().Truncate(time.Minute)
+			}
 		case tick := <-ticker.C:
 			minute := tick.Truncate(time.Minute)
+			if !minute.After(last) {
+				continue
+			}
 			settings, err := s.drSettings()
 			if err == nil && !settings.Disabled {
 				next, err := backup.NextScheduledRun(settings.Schedule, last)
@@ -164,20 +170,20 @@ func (s *Server) disasterRecoveryWorker() {
 	}
 }
 
-func (s *Server) runDisasterRecovery() {
+func (s *Server) runDisasterRecovery() bool {
 	if s.ctx.Err() != nil {
-		return
+		return false
 	}
 	status, err := s.drStatus()
 	if err != nil {
 		logger.Error("disaster recovery status: %v", err)
-		return
+		return false
 	}
 	status.Result, status.Error, status.Started = "running", "", time.Now().UTC()
 	status.Sites, status.SiteTotal = nil, 0
 	if err := s.writeDRStatus(status); err != nil {
 		logger.Error("write disaster recovery status: %v", err)
-		return
+		return false
 	}
 
 	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Hour)
@@ -195,28 +201,46 @@ func (s *Server) runDisasterRecovery() {
 			logger.Error("write site disaster recovery progress: %v", err)
 		}
 	})
-	if id != "" {
+	published := id != ""
+	status.complete(published, err)
+	s.finishDisasterRecovery(status)
+	return published
+}
+
+// complete records published recovery points even when subsequent cleanup fails.
+func (status *drStatus) complete(published bool, err error) {
+	if published {
 		status.LastVerified = time.Now().UTC()
 	}
-	if err != nil {
+	switch {
+	case err == nil:
+		status.Result, status.Error = "succeeded", ""
+	case published:
+		status.Result, status.Error = "warning", err.Error()
+	default:
 		status.Result, status.Error = "failed", err.Error()
-	} else {
-		status.Result = "succeeded"
 	}
-	s.finishDisasterRecovery(status)
 }
 
 func (s *Server) finishDisasterRecovery(status drStatus) {
 	if err := s.writeDRStatus(status); err != nil {
 		logger.Error("write disaster recovery result: %v", err)
 	}
-	if status.Result == "failed" {
+	var title, message string
+	switch status.Result {
+	case "failed":
 		logger.Error("disaster recovery: %s", status.Error)
-		hostname, _ := os.Hostname()
-		s.notifyAdmins("PodNest disaster recovery failed",
-			fmt.Sprintf("Server: %s\n\n%s", hostname, status.Error),
-			"PodNest disaster recovery failed. Check the recovery status for details.")
+		title = "PodNest disaster recovery failed"
+		message = "PodNest disaster recovery failed. Check the recovery status for details."
+	case "warning":
+		logger.Warn("disaster recovery: %s", status.Error)
+		title = "PodNest recovery point published with warnings"
+		message = "PodNest published a verified recovery point. Check the recovery status for cleanup details."
+	default:
+		return
 	}
+	hostname, _ := os.Hostname()
+	s.notifyAdmins(title, fmt.Sprintf("Server: %s\n\n%s", hostname, status.Error), message)
 }
 
 func (s *Server) apiDRSiteArchives(w http.ResponseWriter, r *http.Request) {
