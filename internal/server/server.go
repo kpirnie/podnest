@@ -189,9 +189,10 @@ func (s *Server) Start() error {
 		}
 	}
 
-	// restore pods that were running before the last shutdown or host reboot,
-	// then start the status checker so it cannot flip restorable sites to stopped first
+	// Correct site permissions before restoring pods that need their database files.
+	// Start the status checker after restore so it cannot mark restorable sites stopped.
 	s.goTracked(func() {
+		s.repairStartupPermissions()
 		s.startupRestore()
 		s.watchPodStates()
 	})
@@ -210,9 +211,6 @@ func (s *Server) Start() error {
 
 	// archive yesterday's audit rows and prune the live table daily just after midnight
 	s.goTracked(s.auditMaintenance)
-
-	// background permission fixer
-	s.goTracked(s.permissionReaper)
 
 	// poll container resource stats every 10 seconds
 	s.goTracked(s.pollStats)

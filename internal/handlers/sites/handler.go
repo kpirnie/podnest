@@ -97,6 +97,7 @@ func (h *Handler) RegisterRoutes(api *http.ServeMux) {
 	api.HandleFunc("POST /sites/{id}/start", h.apiSiteStart)
 	api.HandleFunc("POST /sites/{id}/stop", h.apiSiteStop)
 	api.HandleFunc("POST /sites/{id}/restart", h.apiSiteRestart)
+	api.HandleFunc("POST /sites/{id}/fix-permissions", h.apiSiteFixPermissions)
 	api.HandleFunc("POST /sites/{id}/flush", h.apiSiteFlush)
 	api.HandleFunc("GET /sites/{id}/status", h.apiSiteStatus)
 	api.HandleFunc("POST /sites/{id}/recreate", h.apiSiteRecreate)
@@ -960,6 +961,35 @@ func (h *Handler) apiSiteRestart(w http.ResponseWriter, r *http.Request) {
 	// update the site status to running in the database and return a JSON response indicating the running status
 	_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusRunning)
 	apiutil.JSON(w, http.StatusOK, map[string]string{"status": "running"})
+}
+
+// apiSiteFixPermissions repairs the filesystem of a hosted site the user can access.
+func (h *Handler) apiSiteFixPermissions(w http.ResponseWriter, r *http.Request) {
+	site, ok := h.ResolveSite(w, r)
+	if !ok || !requirePod(w, site) {
+		return
+	}
+
+	if h.Backup != nil {
+		claim, err := h.Backup.TryClaim(site.ID, backup.ClaimPermissionRepair)
+		if err != nil {
+			apiutil.Error(w, http.StatusConflict, err)
+			return
+		}
+		defer claim.Release()
+	}
+
+	err := fileutil.RepairSitePermissions(r.Context(), h.DB, h.sitesBase(), site, true)
+	if errors.Is(err, fileutil.ErrPermissionRepairBusy) {
+		apiutil.Error(w, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
+		logger.Error("failed to fix permissions for site %d: %v", site.ID, err)
+		apiutil.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	apiutil.JSON(w, http.StatusOK, map[string]string{"status": "repaired"})
 }
 
 // apiSiteFlush handles the flushing of caches for a specific site, including PHP opcache and Redis cache if applicable.

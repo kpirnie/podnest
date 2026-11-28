@@ -71,9 +71,27 @@ var podRestartCmd = &cobra.Command{
 	},
 }
 
+// fixPermissionsCmd repairs filesystem permissions for a single hosted site.
+var fixPermissionsCmd = &cobra.Command{
+	Use:   "fix-permissions <site>",
+	Short: "Repair a site's filesystem ownership and permissions",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		s, err := loadState()
+		if err != nil {
+			return err
+		}
+		return userRun(s.User, s.UID, "podman", "exec", "podnest",
+			"podnest", "fix-permissions",
+			"--app-path", "/opt/podnest",
+			"--", args[0],
+		)
+	},
+}
+
 // wire up the podman subcommands
 func init() {
-	rootCmd.AddCommand(imagesCmd, containersCmd, pullImagesCmd, podRestartCmd)
+	rootCmd.AddCommand(imagesCmd, containersCmd, pullImagesCmd, podRestartCmd, fixPermissionsCmd)
 }
 
 // runPullImages pulls a fresh copy of every tagged image on the host, reporting

@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"podnest/internal/auth"
@@ -31,7 +30,6 @@ import (
 	"podnest/internal/modules/types/wordpress"
 	"podnest/internal/podman"
 	"podnest/internal/proxy"
-	"podnest/internal/sftp"
 )
 
 // podStateBackstop is how often pod states are reconciled without an event,
@@ -235,93 +233,20 @@ func DetectHostGateway(pc *podman.Client) string {
 	return "127.0.0.1"
 }
 
-// ensurePerms applies uid/gid and mode to path only when they differ. A single
-// Lstat replaces the unconditional Chown+Chmod pair, so the steady state — where
-// nothing has drifted — costs one read syscall per path instead of two writes.
-func ensurePerms(path string, uid, gid int, mode os.FileMode) {
-	fi, err := os.Lstat(path)
+// repairStartupPermissions corrects the site layout and database ownership once.
+func (s *Server) repairStartupPermissions() {
+	sites, err := db.GetAllSites(s.cfg.DB)
 	if err != nil {
+		logger.Error("startup permissions: failed to load sites: %v", err)
 		return
 	}
 
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		if int(st.Uid) != uid || int(st.Gid) != gid {
-			if err := os.Chown(path, uid, gid); err != nil {
-				logger.Debug("ensurePerms: chown %s: %v", path, err)
-			}
-		}
-	}
-
-	// compare the full permission word including setuid/setgid/sticky
-	if fi.Mode()&os.ModePerm|fi.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != mode {
-		if err := os.Chmod(path, mode); err != nil {
-			logger.Debug("ensurePerms: chmod %s: %v", path, err)
-		}
-	}
-}
-
-// permissionReaper periodically corrects ownership and permissions on all site
-// directories — fires immediately on startup then every 5 minutes, walking the
-// db tree on each pass since drift there stops the pod from starting at all.
-// The recursive html tree walk runs on its own 6-hour ticker: drift beneath
-// html only occurs after a restore, clone, or import, each of which now
-// corrects its own tree, so the walk is a safety net rather than the primary
-// mechanism.
-func (s *Server) permissionReaper() {
-	fix := func() {
-		sites, err := db.GetAllSites(s.cfg.DB)
-		if err != nil {
-			logger.Error("permissionReaper: failed to load sites: %v", err)
+	for _, site := range sites {
+		if s.ctx.Err() != nil {
 			return
 		}
-
-		// loop over all sites and ensure ownership and permissions are correct
-		for _, site := range sites {
-			siteDir := s.sitesBase() + "/" + site.Name
-			sftpUID := sftp.UIDForSite(site.ID)
-
-			ensurePerms(siteDir, 0, 0, 0755)
-			ensurePerms(siteDir+"/html", sftpUID, sftpUID, os.ModeSetgid|0775)
-			ensurePerms(siteDir+"/nginx", sftpUID, sftpUID, 0755)
-			ensurePerms(siteDir+"/nginx/logs", 101, 101, 0750)
-
-			for _, d := range []string{"php-fpm", "redis"} {
-				ensurePerms(siteDir+"/"+d, sftpUID, sftpUID, 0755)
-			}
-			// the whole db tree, not just its top directory — mariadb runs as
-			// 999 inside the userns and cannot write contents left owned by
-			// another uid, which stalls the pod on start
-			ensurePerms(siteDir+"/db", 999, 999, 0755)
-			fileutil.ChownTree(siteDir+"/db", 999)
-
-			ensurePerms(siteDir+"/backups", 0, sftpUID, 0750)
-		}
-	}
-
-	sweep := func() {
-		sites, err := db.GetAllSites(s.cfg.DB)
-		if err != nil {
-			logger.Error("permissionReaper: sweep: failed to load sites: %v", err)
-			return
-		}
-		for _, site := range sites {
-			fileutil.ChownTree(s.sitesBase()+"/"+site.Name+"/html", sftp.UIDForSite(site.ID))
-		}
-	}
-
-	fix()
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-	sweepTicker := time.NewTicker(6 * time.Hour)
-	defer sweepTicker.Stop()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-ticker.C:
-			fix()
-		case <-sweepTicker.C:
-			sweep()
+		if err := fileutil.RepairSitePermissions(s.ctx, s.cfg.DB, s.sitesBase(), site, false); err != nil {
+			logger.Error("startup permissions: site %s: %v", site.Name, err)
 		}
 	}
 }
