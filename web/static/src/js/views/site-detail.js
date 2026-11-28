@@ -335,7 +335,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
             }
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="restart" data-id="${id}" uk-tooltip="Restart the Site"><span uk-icon="refresh"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="flush" data-id="${id}" uk-tooltip="Flush the Caches"><span uk-icon="bolt"></span></button>
-                <button class="uk-button kp-btn-ghost kp-btn-sm" id="sd-fix-permissions">Fix Permissions</button>
+                <button class="uk-button kp-btn-ghost kp-btn-sm" id="sd-fix-permissions" aria-label="Fix Permissions" uk-tooltip="Fix Permissions"><span uk-icon="lock" aria-hidden="true"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm kp-btn-recreate" id="sd-recreate" uk-tooltip="Recreate &amp; Update the Pod"><span uk-icon="history"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" id="sd-clone" uk-tooltip="Clone the Site"><span uk-icon="move"></span></button>
                 ` : ""}
@@ -504,13 +504,13 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
         fixPermissions.disabled = true;
         try {
             if (!await confirm("Fix Permissions", "Repair ownership and permissions for this site?") || signal.aborted) return;
-            fixPermissions.textContent = "Fixing Permissions…";
+            fixPermissions.setAttribute("aria-busy", "true");
             const result = await api.post(`/sites/${id}/fix-permissions`, undefined, 600000);
             if (result?.status === "repaired") toast.success("Site permissions repaired");
         } catch (e) {
             toast.error(e.name === "AbortError" ? "Permission repair timed out" : e.message);
         } finally {
-            fixPermissions.textContent = "Fix Permissions";
+            fixPermissions.removeAttribute("aria-busy");
             fixPermissions.disabled = false;
         }
     });
