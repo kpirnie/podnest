@@ -478,8 +478,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// reverse proxy sites — cascade through the pool, first response that isn't
-	// a transport error or >= 400 streams through unbuffered
+	// Reverse proxy sites try upstreams in order until a response is accepted.
 	if rpPool != nil {
 
 		// tag the request with its site so the dialer can refuse another owner's upstream
@@ -495,35 +494,37 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			replayable, body = bufferReplayBody(r)
 		}
 
-		// first attempt
-		first := rpPool.At(startIdx)
-		firstTransport := p.rpTransportForTarget(first)
-		if p.literalUpstreamAllowed(r.Context(), siteID, first) && tryUpstream(cw, r, first, p.getOrCreateRPProxy(first.URL, first.PassHost, firstTransport)) {
-			cacheDone()
-			p.writeAccessLog(r, sw.status, sw.bytes, start, time.Since(start), clientIPStr, siteID, siteName)
-			return
+		var accept func() bool
+		if replayable && rpPool.Len() > 1 {
+			ctx, acceptResponse, finish := startUpstreamFailover(r.Context(), upstreamFailoverBudget)
+			defer finish()
+			r = r.WithContext(ctx)
+			accept = acceptResponse
 		}
 
-		if !replayable {
-			http.Error(sw, "upstream unavailable", http.StatusBadGateway)
-			p.writeAccessLog(r, http.StatusBadGateway, 0, start, time.Since(start), clientIPStr, siteID, siteName)
-			return
-		}
-
-		// first upstream failed — try the remaining upstreams
-		for i := 1; i < rpPool.Len(); i++ {
+		for i := 0; i < rpPool.Len() && r.Context().Err() == nil; i++ {
+			if i > 0 {
+				resetReplayBody(r, body)
+			}
 			target := rpPool.At(startIdx + i)
-			resetReplayBody(r, body)
-			if p.literalUpstreamAllowed(r.Context(), siteID, target) && tryUpstream(cw, r, target, p.getOrCreateRPProxy(target.URL, target.PassHost, p.rpTransportForTarget(target))) {
+			if p.literalUpstreamAllowed(r.Context(), siteID, target) && tryUpstream(cw, r, p.getOrCreateRPProxy(target.URL, target.PassHost, p.rpTransportForTarget(target)), accept) {
 				cacheDone()
 				p.writeAccessLog(r, sw.status, sw.bytes, start, time.Since(start), clientIPStr, siteID, siteName)
 				return
 			}
-			logger.Debug("proxy: upstream %d failed, trying next", i)
+			if !replayable {
+				break
+			}
 		}
 
-		http.Error(sw, "all upstreams unavailable", http.StatusBadGateway)
-		p.writeAccessLog(r, http.StatusBadGateway, 0, start, time.Since(start), clientIPStr, siteID, siteName)
+		status, message := http.StatusBadGateway, "all upstreams unavailable"
+		if context.Cause(r.Context()) == errUpstreamFailoverTimeout {
+			status, message = http.StatusGatewayTimeout, "upstream failover timed out"
+		} else if !replayable {
+			message = "upstream unavailable"
+		}
+		http.Error(sw, message, status)
+		p.writeAccessLog(r, status, 0, start, time.Since(start), clientIPStr, siteID, siteName)
 		return
 	}
 

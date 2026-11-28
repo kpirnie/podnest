@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sync/atomic"
+	"time"
 
 	"podnest/internal/logger"
 )
@@ -40,10 +41,37 @@ type upstreamEntry struct {
 	skipVerify bool
 }
 
-// the cached ReverseProxy's ModifyResponse can signal without closing over
-// per-request state — a captured bool would be shared across every request
-// served by the cached proxy.
-type commitKey struct{}
+// upstreamAttemptKey passes request-local state to the shared proxy.
+type upstreamAttemptKey struct{}
+
+type upstreamAttempt struct {
+	committed atomic.Bool
+	accept    func() bool
+}
+
+// upstreamFailoverBudget bounds the time spent finding an upstream while
+// leaving room for a fallback after a full 60-second response-header wait.
+const upstreamFailoverBudget = 90 * time.Second
+
+var errUpstreamFailoverTimeout = errors.New("upstream failover time budget exhausted")
+
+// startUpstreamFailover returns a cancellation context, an acceptance callback,
+// and cleanup. Accepting a response stops the timer without canceling its body.
+func startUpstreamFailover(parent context.Context, budget time.Duration) (context.Context, func() bool, func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	timer := time.AfterFunc(budget, func() { cancel(errUpstreamFailoverTimeout) })
+	accept := func() bool {
+		if !timer.Stop() {
+			cancel(errUpstreamFailoverTimeout)
+			return false
+		}
+		return ctx.Err() == nil
+	}
+	return ctx, accept, func() {
+		timer.Stop()
+		cancel(nil)
+	}
+}
 
 // rpMaxReplayBytes bounds how large a request body may be before the cascade
 // gives up on failover. Buffering an arbitrarily large upload to make retry
@@ -139,10 +167,10 @@ func shouldFailover(method string, status int) bool {
 // before any bytes reach the client, so a rejected upstream can fall through to
 // the next while an accepted one streams straight through.
 // Returns true if the response was committed to the client.
-func tryUpstream(w http.ResponseWriter, r *http.Request, target UpstreamTarget, rp *httputil.ReverseProxy) bool {
-	var committed atomic.Bool
-	rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), commitKey{}, &committed)))
-	return committed.Load()
+func tryUpstream(w http.ResponseWriter, r *http.Request, rp *httputil.ReverseProxy, accept func() bool) bool {
+	attempt := &upstreamAttempt{accept: accept}
+	rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), upstreamAttemptKey{}, attempt)))
+	return attempt.committed.Load()
 }
 
 // bufferReplayBody reads the request body into memory so a failed upstream can
@@ -243,8 +271,11 @@ func newReverseProxy(target *url.URL, transport *http.Transport, passHost bool, 
 				return errUpstreamStatus
 			}
 			if resp.Request != nil {
-				if c, ok := resp.Request.Context().Value(commitKey{}).(*atomic.Bool); ok {
-					c.Store(true)
+				if attempt, ok := resp.Request.Context().Value(upstreamAttemptKey{}).(*upstreamAttempt); ok {
+					if attempt.accept != nil && !attempt.accept() {
+						return resp.Request.Context().Err()
+					}
+					attempt.committed.Store(true)
 				}
 			}
 			return nil

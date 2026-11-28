@@ -688,7 +688,7 @@ func renderNginxPHP(configJSON string, listenPort int, burst int) (string, error
         fastcgi_param PATH_INFO $fastcgi_path_info;
 		fastcgi_param HTTPS on;
 		fastcgi_param HTTP_X_FORWARDED_PROTO $http_x_forwarded_proto;
-        fastcgi_read_timeout    300;
+        fastcgi_read_timeout    60;
         fastcgi_connect_timeout 60;
         fastcgi_send_timeout    300;
         fastcgi_buffer_size     32k;
@@ -785,7 +785,7 @@ func renderNginxProxy(configJSON string, upstreamPort int, listenPort int) (stri
         proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header   X-Forwarded-Proto $scheme;
         proxy_cache_bypass $http_upgrade;
-        proxy_read_timeout 300;
+        proxy_read_timeout 60;
         proxy_connect_timeout 60;
         proxy_send_timeout 300;
     }
