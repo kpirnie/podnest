@@ -65,8 +65,8 @@ func createDRRestoreState(ctx context.Context, database *sql.DB, sites []drSiteP
 	for _, site := range sites {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO kppn_dr_restore
 			(site_id,name,files,db_snapshot,original_status,state,error)
-			SELECT id,name,?,?,site_status,'pending','' FROM kppn_sites WHERE id=? AND name=?`,
-			site.Files, site.DB, site.SiteID, site.Name); err != nil {
+			SELECT id,name,?,?,COALESCE(?,site_status),'pending','' FROM kppn_sites WHERE id=? AND name=?`,
+			site.Files, site.DB, site.OriginalStatus, site.SiteID, site.Name); err != nil {
 			return err
 		}
 	}

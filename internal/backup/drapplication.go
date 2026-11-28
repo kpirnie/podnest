@@ -28,9 +28,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// ErrDRStorageBusy reports that another local recovery operation holds the lock.
+var ErrDRStorageBusy = errors.New("another disaster recovery operation holds the local lock")
+
 // SnapshotDisasterRecovery captures an application checkpoint and verified
 // snapshots for every hosted site as one recovery point.
-func (m *Manager) SnapshotDisasterRecovery(ctx context.Context, report func(DRSiteBackupStatus)) (snapshotID string, err error) {
+func (m *Manager) SnapshotDisasterRecovery(ctx context.Context, onStart func() error, report func(DRSiteBackupStatus)) (snapshotID string, err error) {
+	// Hold an advisory lock across staging, verification and retention. The
+	// kernel releases it if the process is killed.
+	work, lock, err := m.lockDRStorage(unix.LOCK_EX)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	if err := onStart(); err != nil {
+		return "", err
+	}
+
 	if err := db.ValidateNodeKey(); err != nil {
 		return "", err
 	}
@@ -55,14 +69,6 @@ func (m *Manager) SnapshotDisasterRecovery(ctx context.Context, report func(DRSi
 	if err != nil || len(key) != drKeyEnvelopeLen || !bytes.Equal(digest[:], enrolled) {
 		return "", errors.New("verify disaster recovery key enrollment in the configured bucket before taking a snapshot")
 	}
-
-	// Hold an advisory lock across staging, verification and retention. The
-	// kernel releases it if the process is killed.
-	work, lock, err := m.lockDRStorage(unix.LOCK_EX)
-	if err != nil {
-		return "", err
-	}
-	defer lock.Close()
 
 	release, err := acquireDRWriter(ctx, s3, id)
 	if err != nil {
@@ -158,6 +164,9 @@ func (m *Manager) lockDRStorage(mode int) (string, *os.File, error) {
 	}
 	if err := unix.Flock(int(lock.Fd()), mode|unix.LOCK_NB); err != nil {
 		lock.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return "", nil, ErrDRStorageBusy
+		}
 		return "", nil, fmt.Errorf("acquire disaster recovery lock: %w", err)
 	}
 	return work, lock, nil

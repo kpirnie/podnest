@@ -141,12 +141,14 @@ func (s *Server) disasterRecoveryWorker() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	last := time.Now().Truncate(time.Minute)
+	pending := false
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-s.drRun:
-			if s.runDisasterRecovery() {
+			if published, _ := s.runDisasterRecovery(false); published {
+				pending = false
 				// The verified manual point satisfies schedule times through this run.
 				last = time.Now().Truncate(time.Minute)
 			}
@@ -155,41 +157,53 @@ func (s *Server) disasterRecoveryWorker() {
 			if !minute.After(last) {
 				continue
 			}
-			settings, err := s.drSettings()
-			if err == nil && !settings.Disabled {
-				next, err := backup.NextScheduledRun(settings.Schedule, last)
-				if err == nil && !next.After(minute) {
-					configured, enrolled, err := s.backup.DRReadiness(s.ctx)
-					if err == nil && configured && enrolled {
-						s.runDisasterRecovery()
-					}
-				}
-			}
+			previous := last
 			last = minute
+			settings, err := s.drSettings()
+			if err != nil {
+				continue
+			}
+			if settings.Disabled {
+				pending = false
+				continue
+			}
+			if !pending {
+				due, err := backup.NextScheduledRun(settings.Schedule, previous)
+				pending = err == nil && !due.After(minute)
+			}
+			if !pending || s.restoreBusy.Load() {
+				continue
+			}
+			configured, enrolled, err := s.backup.DRReadiness(s.ctx)
+			if err != nil {
+				continue
+			}
+			pending = false
+			if configured && enrolled {
+				_, pending = s.runDisasterRecovery(true)
+			}
 		}
 	}
 }
 
-func (s *Server) runDisasterRecovery() bool {
+func (s *Server) runDisasterRecovery(scheduled bool) (published, deferred bool) {
 	if s.ctx.Err() != nil {
-		return false
+		return false, false
 	}
 	status, err := s.drStatus()
 	if err != nil {
 		logger.Error("disaster recovery status: %v", err)
-		return false
+		return false, false
 	}
 	status.Result, status.Error, status.Started = "running", "", time.Now().UTC()
 	status.Sites, status.SiteTotal = nil, 0
-	if err := s.writeDRStatus(status); err != nil {
-		logger.Error("write disaster recovery status: %v", err)
-		return false
-	}
 
 	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Hour)
 	defer cancel()
 	siteIndex := make(map[int64]int)
-	id, err := s.backup.SnapshotDisasterRecovery(ctx, func(progress backup.DRSiteBackupStatus) {
+	id, err := s.backup.SnapshotDisasterRecovery(ctx, func() error {
+		return s.writeDRStatus(status)
+	}, func(progress backup.DRSiteBackupStatus) {
 		status.SiteTotal = progress.Total
 		if index, ok := siteIndex[progress.ID]; ok {
 			status.Sites[index] = progress
@@ -201,10 +215,13 @@ func (s *Server) runDisasterRecovery() bool {
 			logger.Error("write site disaster recovery progress: %v", err)
 		}
 	})
-	published := id != ""
+	if scheduled && errors.Is(err, backup.ErrDRStorageBusy) {
+		return false, true
+	}
+	published = id != ""
 	status.complete(published, err)
 	s.finishDisasterRecovery(status)
-	return published
+	return published, false
 }
 
 // complete records published recovery points even when subsequent cleanup fails.

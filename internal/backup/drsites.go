@@ -22,11 +22,12 @@ import (
 )
 
 type drSitePoint struct {
-	SiteID  int64    `json:"site_id"`
-	Name    string   `json:"name"`
-	Files   string   `json:"files"`
-	DB      string   `json:"database,omitempty"`
-	Domains []string `json:"domains,omitempty"`
+	SiteID         int64    `json:"site_id"`
+	Name           string   `json:"name"`
+	Files          string   `json:"files"`
+	DB             string   `json:"database,omitempty"`
+	Domains        []string `json:"domains,omitempty"`
+	OriginalStatus *int     `json:"original_status,omitempty"`
 }
 
 // DRSiteBackupStatus describes a site's result in the current backup run.
@@ -252,7 +253,7 @@ func (m *Manager) retainedDRSite(ctx context.Context, s3 *s3Config, nodeID, pass
 	if site.Name != entry.Name {
 		return point, errors.New("the failed site's original recovery identity has changed")
 	}
-	if err := m.db.QueryRowContext(ctx, `SELECT files,db_snapshot FROM kppn_dr_restore WHERE site_id=?`, site.ID).Scan(&point.Files, &point.DB); err != nil {
+	if err := m.db.QueryRowContext(ctx, `SELECT files,db_snapshot,original_status FROM kppn_dr_restore WHERE site_id=?`, site.ID).Scan(&point.Files, &point.DB, &point.OriginalStatus); err != nil {
 		return point, err
 	}
 	if point.Files == "" {
