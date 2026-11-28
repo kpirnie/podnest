@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -204,19 +205,16 @@ func (h *Handler) apiImportSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) apiGetBackupSettings(w http.ResponseWriter, r *http.Request) {
-	keys := []string{
-		"backup_retain_days", "backup_schedule",
-		"s3_endpoint", "s3_bucket", "s3_region", "s3_access_key", "s3_secret_key",
+	settings, err := db.GetAllSettings(h.DB)
+	if err != nil {
+		logger.Error("apiGetBackupSettings: %v", err)
+		apiutil.Error(w, http.StatusInternalServerError, err)
+		return
 	}
+	keys := settingGroups["backups"]
 	out := make(map[string]string, len(keys))
-	for _, k := range keys {
-		val, err := db.GetSetting(h.DB, k)
-		if err != nil {
-			logger.Error("apiGetBackupSettings: failed to retrieve '%s': %v", k, err)
-			apiutil.Error(w, http.StatusInternalServerError, err)
-			return
-		}
-		out[k] = val
+	for _, key := range keys {
+		out[key] = settings[key]
 	}
 	maskSettings(out, "s3_access_key", "s3_secret_key")
 	logger.Debug("apiGetBackupSettings: retrieved backup settings")
@@ -231,24 +229,24 @@ func (h *Handler) apiUpdateBackupSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	allowed := map[string]bool{
-		"backup_retain_days": true, "backup_schedule": true,
-		"s3_endpoint": true, "s3_bucket": true, "s3_region": true,
-		"s3_access_key": true, "s3_secret_key": true,
-	}
+	allowed := settingGroups["backups"]
+	values := make(map[string]string, len(allowed))
 	for k, v := range incoming {
-		if !allowed[k] {
+		if !slices.Contains(allowed, k) {
 			logger.Warn("apiUpdateBackupSettings: rejected unknown key '%s'", k)
 			continue
 		}
 		if (k == "s3_access_key" || k == "s3_secret_key") && maskedSetting(v) {
 			continue
 		}
-		if err := db.SetSetting(h.DB, k, v); err != nil {
-			logger.Error("apiUpdateBackupSettings: persist '%s': %v", k, err)
-			apiutil.Error(w, http.StatusInternalServerError, err)
-			return
-		}
+		values[k] = v
+	}
+	if err := db.SetSettings(h.DB, values); err != nil {
+		logger.Error("apiUpdateBackupSettings: persist settings: %v", err)
+		apiutil.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	for k, v := range values {
 		h.applySettingLive(k, v)
 	}
 

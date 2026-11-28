@@ -163,6 +163,7 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 	// hold the total size of data added across all repos for this backup run
 	var totalSize int64
 	var backupType int
+	var destinations models.BackupDestinations
 	var retentionErr error
 
 	// if local backup is enabled, run restic backup for the file tree and DB dump
@@ -190,6 +191,7 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 			retentionErr = errors.Join(retentionErr, fmt.Errorf("local: %w", err))
 		}
 		backupType = models.BackupTypeLocal
+		destinations |= models.BackupDestinationLocal
 	}
 
 	// if S3 backup is enabled and configured, run restic backup for the file tree and DB dump
@@ -214,6 +216,7 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 			logger.Warn("Backup: S3 forget/prune failed for site %d: %v", site.ID, err)
 			retentionErr = errors.Join(retentionErr, fmt.Errorf("S3: %w", err))
 		}
+		destinations |= models.BackupDestinationS3
 		if backupType == 0 {
 			backupType = models.BackupTypeS3
 		}
@@ -231,12 +234,13 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 
 	// record the completed backup in the database
 	b := &models.Backup{
-		SiteID:     site.ID,
-		SnapshotID: tag,
-		Label:      label,
-		BackupType: backupType,
-		SizeBytes:  totalSize,
-		Domains:    domainList,
+		SiteID:       site.ID,
+		SnapshotID:   tag,
+		Label:        label,
+		BackupType:   backupType,
+		Destinations: destinations,
+		SizeBytes:    totalSize,
+		Domains:      domainList,
 	}
 	id, err := db.CreateBackup(m.db, b)
 	if err != nil {
@@ -647,15 +651,15 @@ func (m *Manager) reconcileBackupRecords(ctx context.Context, site *models.Site,
 
 	// union of surviving tags across every enabled repo
 	tags := make(map[string]bool)
-	unread := false
+	var checked models.BackupDestinations
 
 	// collect surviving tags from the local repo
 	if repo.LocalEnabled {
 		t, err := m.snapshotTags(ctx, repo.LocalPath, resticEnv(repo.RepoPassword, nil))
 		if err != nil {
 			logger.Warn("reconcileBackupRecords: local snapshots for site %d: %v", site.ID, err)
-			unread = true
 		} else {
+			checked |= models.BackupDestinationLocal
 			for k := range t {
 				tags[k] = true
 			}
@@ -667,17 +671,15 @@ func (m *Manager) reconcileBackupRecords(ctx context.Context, site *models.Site,
 		t, err := m.snapshotTags(ctx, s3RepoURL(s3.endpoint, s3.bucket, site.Name), resticEnv(repo.RepoPassword, s3))
 		if err != nil {
 			logger.Warn("reconcileBackupRecords: S3 snapshots for site %d: %v", site.ID, err)
-			unread = true
 		} else {
+			checked |= models.BackupDestinationS3
 			for k := range t {
 				tags[k] = true
 			}
 		}
 	}
 
-	// an unreadable repo means an incomplete picture — never prune on a guess
-	if unread {
-		logger.Warn("reconcileBackupRecords: skipping site %d, a repo could not be read", site.ID)
+	if checked == 0 {
 		return
 	}
 
@@ -694,10 +696,16 @@ func (m *Manager) reconcileBackupRecords(ctx context.Context, site *models.Site,
 			continue
 		}
 
-		// a record whose destination is switched off was never looked for, so its
-		// absence from tags says nothing about whether the snapshot still exists
-		if (b.BackupType == models.BackupTypeLocal && !repo.LocalEnabled) ||
-			(b.BackupType == models.BackupTypeS3 && (!repo.S3Enabled || s3 == nil)) {
+		possible := b.Destinations
+		if possible == 0 {
+			// Old local records could also have an S3 copy. Old S3 records
+			// were written only when the run had no local copy.
+			possible = models.BackupDestinationS3
+			if b.BackupType != models.BackupTypeS3 {
+				possible |= models.BackupDestinationLocal
+			}
+		}
+		if possible&^checked != 0 {
 			continue
 		}
 		if err := db.DeleteBackup(m.db, b.ID); err != nil {
@@ -1077,18 +1085,18 @@ func (m *Manager) CreateFinalBackup(ctx context.Context, site *models.Site) (des
 		domainList = append(domainList, d.Domain)
 	}
 
-	// record in DB so Export can find the snapshot
+	// Record the single repository used for the final backup.
+	backupType, destination := models.BackupTypeLocal, models.BackupDestinationLocal
+	if s3 != nil {
+		backupType, destination = models.BackupTypeS3, models.BackupDestinationS3
+	}
 	b := &models.Backup{
-		SiteID:     site.ID,
-		SnapshotID: tag,
-		Label:      "final",
-		BackupType: func() int {
-			if s3 != nil {
-				return models.BackupTypeS3
-			}
-			return models.BackupTypeLocal
-		}(),
-		Domains: domainList,
+		SiteID:       site.ID,
+		SnapshotID:   tag,
+		Label:        "final",
+		BackupType:   backupType,
+		Destinations: destination,
+		Domains:      domainList,
 	}
 	bid, err := db.CreateBackup(m.db, b)
 	if err != nil {

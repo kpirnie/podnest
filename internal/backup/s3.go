@@ -45,20 +45,10 @@ func s3RepoURL(endpoint, bucket, siteName string) string {
 // loadS3Config reads S3 settings from the database; returns nil if incomplete
 func (m *Manager) loadS3Config() (*s3Config, error) {
 
-	// restic S3 backend requires endpoint and bucket at minimum; access key and secret key can be empty for public buckets
-	keys := []string{
-		"s3_endpoint", "s3_bucket", "s3_region",
-		"s3_access_key", "s3_secret_key",
-	}
-
-	// read all S3 settings in one batch
-	vals := make(map[string]string, len(keys))
-	for _, k := range keys {
-		v, err := db.GetSetting(m.db, k)
-		if err != nil {
-			return nil, err
-		}
-		vals[k] = v
+	// Read one SQLite snapshot so credentials and endpoint stay consistent.
+	vals, err := db.GetAllSettings(m.db)
+	if err != nil {
+		return nil, err
 	}
 
 	// endpoint and bucket are the minimum required fields

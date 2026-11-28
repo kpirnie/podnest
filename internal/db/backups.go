@@ -133,9 +133,9 @@ func CreateBackup(db *sql.DB, b *models.Backup) (int64, error) {
 	// insert the backup record; created is set by the DB default
 	res, err := db.Exec(`
 		INSERT INTO kppn_backups
-			(site_id, snapshot_id, label, backup_type, size_bytes, domains)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		b.SiteID, b.SnapshotID, b.Label, b.BackupType, b.SizeBytes, string(domainsJSON),
+			(site_id, snapshot_id, label, backup_type, size_bytes, domains, destinations)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		b.SiteID, b.SnapshotID, b.Label, b.BackupType, b.SizeBytes, string(domainsJSON), b.Destinations,
 	)
 	if err != nil {
 		logger.Error("CreateBackup: site %d: %v", b.SiteID, err)
@@ -157,7 +157,7 @@ func ListBackups(db *sql.DB, siteID int64) ([]*models.Backup, error) {
 
 	// order newest-first so the UI can display most recent at the top
 	rows, err := db.Query(`
-		SELECT id, site_id, snapshot_id, label, backup_type, size_bytes, created, domains
+		SELECT id, site_id, snapshot_id, label, backup_type, size_bytes, created, domains, destinations
 		FROM kppn_backups WHERE site_id = ?
 		ORDER BY created DESC`, siteID,
 	)
@@ -174,7 +174,7 @@ func ListBackups(db *sql.DB, siteID int64) ([]*models.Backup, error) {
 		var domainsJSON string
 		if err := rows.Scan(
 			&b.ID, &b.SiteID, &b.SnapshotID,
-			&b.Label, &b.BackupType, &b.SizeBytes, &b.Created, &domainsJSON,
+			&b.Label, &b.BackupType, &b.SizeBytes, &b.Created, &domainsJSON, &b.Destinations,
 		); err != nil {
 			logger.Error("ListBackups: scan: %v", err)
 			return nil, err
@@ -196,11 +196,11 @@ func GetBackup(db *sql.DB, id int64) (*models.Backup, error) {
 	// query for the specific backup record
 	b := &models.Backup{}
 	err := db.QueryRow(`
-		SELECT id, site_id, snapshot_id, label, backup_type, size_bytes, created, domains
+		SELECT id, site_id, snapshot_id, label, backup_type, size_bytes, created, domains, destinations
 		FROM kppn_backups WHERE id = ?`, id,
 	).Scan(
 		&b.ID, &b.SiteID, &b.SnapshotID,
-		&b.Label, &b.BackupType, &b.SizeBytes, &b.Created, &domainsJSON,
+		&b.Label, &b.BackupType, &b.SizeBytes, &b.Created, &domainsJSON, &b.Destinations,
 	)
 	if err == sql.ErrNoRows {
 		logger.Debug("GetBackup: no backup with id %d", id)

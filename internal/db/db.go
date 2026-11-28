@@ -145,6 +145,7 @@ func migrateColumns(db *sql.DB) error {
 		`ALTER TABLE kppn_sites ADD COLUMN parent_id INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE kppn_sessions ADD COLUMN csrf_token TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE kppn_backups ADD COLUMN domains TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE kppn_backups ADD COLUMN destinations INTEGER NOT NULL DEFAULT 0`,
 		// reverse proxy support
 		`ALTER TABLE kppn_rp_routes ADD COLUMN pass_host INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE kppn_rp_routes ADD COLUMN skip_verify INTEGER NOT NULL DEFAULT 0`,
@@ -691,6 +692,7 @@ CREATE TABLE IF NOT EXISTS kppn_backups (
     snapshot_id TEXT    NOT NULL,
     label       TEXT    NOT NULL DEFAULT '',
     backup_type INTEGER NOT NULL DEFAULT 1,
+    destinations INTEGER NOT NULL DEFAULT 0,
     size_bytes  INTEGER NOT NULL DEFAULT 0,
     created     DATETIME NOT NULL DEFAULT (datetime('now'))
 );

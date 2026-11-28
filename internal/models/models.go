@@ -151,6 +151,14 @@ const (
 	BackupTypeS3    = 2
 )
 
+// BackupDestinations records the repositories that received a complete backup.
+type BackupDestinations uint8
+
+const (
+	BackupDestinationLocal BackupDestinations = 1 << iota
+	BackupDestinationS3
+)
+
 // node link statuses
 const (
 	NodeStatusPending = 1
@@ -318,14 +326,15 @@ type BackupRepo struct {
 
 // Backup represents a recorded restic snapshot for a site
 type Backup struct {
-	ID         int64
-	SiteID     int64
-	SnapshotID string // restic snapshot ID
-	Label      string // human-readable label (e.g. "pre-update")
-	BackupType int    // BackupTypeLocal or BackupTypeS3
-	SizeBytes  int64
-	Domains    []string // site domains at time of backup; first is primary
-	Created    time.Time
+	ID           int64
+	SiteID       int64
+	SnapshotID   string             // restic snapshot ID
+	Label        string             // human-readable label (e.g. "pre-update")
+	BackupType   int                // preferred repository for restore or export
+	Destinations BackupDestinations `json:"-"` // zero for records created before destination tracking
+	SizeBytes    int64
+	Domains      []string // site domains at time of backup; first is primary
+	Created      time.Time
 }
 
 // SiteCron represents a scheduled command for a site
