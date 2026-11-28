@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -88,6 +89,15 @@ func runRecover(cmd *cobra.Command, args []string) error {
 	}
 
 	state, err := loadState()
+	if errors.Is(err, os.ErrNotExist) && !recoverRetry {
+		lock, lockErr := lockFreshRecovery(stateDir)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer lock.Close()
+		// Another bootstrap may have completed before we acquired the lock.
+		state, err = loadState()
+	}
 	if err == nil {
 		if !recoverRetry && !recoverFull {
 			return errors.New("PodNest is already installed; use its recovery panel or pdnctl recover --full to resume initial recovery")
@@ -97,30 +107,36 @@ func runRecover(cmd *cobra.Command, args []string) error {
 	if recoverRetry || !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if !recoverUsername.MatchString(recoverUser) || recoverEndpoint == "" || recoverBucket == "" || !validVersion(recoverVersion) ||
+	if !recoverUsername.MatchString(recoverUser) || !validVersion(recoverVersion) ||
 		(recoverSource != "" && !recoverID.MatchString(recoverSource)) {
-		return errors.New("fresh recovery requires --user, --endpoint and --bucket, with a valid image channel and source ID")
+		return errors.New("fresh recovery requires --user and a valid image channel and source ID")
 	}
-	if existing, err := user.Lookup(recoverUser); err == nil {
+	var localReady bool
+	if existing, lookupErr := user.Lookup(recoverUser); lookupErr == nil {
 		if err := verifyRecoveryHome(existing); err != nil {
 			return err
 		}
+		root, err := os.OpenRoot(existing.HomeDir)
+		if err != nil {
+			return err
+		}
+		_, ready, err := publishedRecovery(root, existing.HomeDir)
+		root.Close()
+		if err != nil {
+			return err
+		}
+		localReady = ready
+	}
+	if !localReady && (recoverEndpoint == "" || recoverBucket == "") {
+		return errors.New("fetching a recovery checkpoint requires --endpoint and --bucket")
 	}
 
-	var request drStageRequest
-	request.Storage.Endpoint, request.Storage.Bucket, request.Storage.Region = recoverEndpoint, recoverBucket, recoverRegion
-	if request.Storage.AccessKey, err = readRecoverySecret("S3 access key ID"); err != nil {
-		return err
-	}
-	if request.Storage.SecretKey, err = readRecoverySecret("S3 secret access key"); err != nil {
-		return err
-	}
 	installUser, installVersion = recoverUser, recoverVersion
 	err = runInstall(func(account *user.User, uid int, dataPath string) error {
 		if err := verifyRecoveryHome(account); err != nil {
 			return err
 		}
-		return recoverHostData(ctx, account, uid, dataPath, cmd, request)
+		return recoverHostData(ctx, account, uid, dataPath, cmd)
 	})
 	if err != nil {
 		return err
@@ -134,6 +150,45 @@ func runRecover(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Printf("The recovery-only panel listens on 127.0.0.1:%d. Forward that port over SSH to finish restoring sites.\n", state.Port)
 	return nil
+}
+
+// lockFreshRecovery serializes replacement-host bootstraps through installation.
+func lockFreshRecovery(dir string) (*os.File, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "recovery.lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		lock.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, errors.New("fresh PodNest recovery already running on this host")
+		}
+		return nil, fmt.Errorf("lock fresh PodNest recovery: %w", err)
+	}
+	return lock, nil
+}
+
+// publishedRecovery identifies a local checkpoint and whether its key is ready.
+func publishedRecovery(root *os.Root, home string) (string, bool, error) {
+	marker, err := root.ReadFile(filepath.Join("sites", drBootstrapMarker))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	id := strings.TrimSpace(string(marker))
+	if !recoverID.MatchString(id) || (recoverSource != "" && id != recoverSource) {
+		return "", false, errors.New("staged application is from a different recovery source")
+	}
+	err = checkPNEnv(filepath.Join(home, pnEnvName))
+	if errors.Is(err, os.ErrNotExist) {
+		return id, false, nil
+	}
+	return id, err == nil, err
 }
 
 func verifyRecoveryHome(account *user.User) error {
@@ -200,7 +255,7 @@ func readRecoverySecret(label string) (string, error) {
 	return string(value), nil
 }
 
-func recoverHostData(ctx context.Context, account *user.User, uid int, dataPath string, cmd *cobra.Command, request drStageRequest) error {
+func recoverHostData(ctx context.Context, account *user.User, uid int, dataPath string, cmd *cobra.Command) error {
 	home := account.HomeDir
 	root, err := os.OpenRoot(home)
 	if err != nil {
@@ -208,19 +263,16 @@ func recoverHostData(ctx context.Context, account *user.User, uid int, dataPath 
 	}
 	defer root.Close()
 
-	installed, err := root.ReadFile(filepath.Join("sites", drBootstrapMarker))
-	appPublished := err == nil
+	source, ready, err := publishedRecovery(root, home)
+	if err != nil {
+		return err
+	}
+	if ready {
+		return nil
+	}
+	appPublished := source != ""
 	if appPublished {
-		id := strings.TrimSpace(string(installed))
-		if !recoverID.MatchString(id) || (recoverSource != "" && id != recoverSource) {
-			return errors.New("staged application is from a different recovery source")
-		}
-		recoverSource = id
-		if err := checkPNEnv(filepath.Join(home, pnEnvName)); err == nil {
-			return nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+		recoverSource = source
 	}
 
 	if pending, err := root.ReadFile(drPendingMarker); err == nil {
@@ -229,6 +281,17 @@ func recoverHostData(ctx context.Context, account *user.User, uid int, dataPath 
 			return errors.New("interrupted bootstrap is for a different recovery source")
 		}
 		recoverSource = id
+	}
+	var request drStageRequest
+	request.Storage.Endpoint, request.Storage.Bucket, request.Storage.Region = recoverEndpoint, recoverBucket, recoverRegion
+	if request.Storage.Endpoint == "" || request.Storage.Bucket == "" {
+		return errors.New("fetching a recovery checkpoint requires --endpoint and --bucket")
+	}
+	if request.Storage.AccessKey, err = readRecoverySecret("S3 access key ID"); err != nil {
+		return err
+	}
+	if request.Storage.SecretKey, err = readRecoverySecret("S3 secret access key"); err != nil {
+		return err
 	}
 	image := "ghcr.io/kpirnie/podnest:" + installVersion
 	if recoverSource == "" {
