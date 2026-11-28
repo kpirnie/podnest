@@ -129,7 +129,7 @@ func (m *Manager) captureDRSite(ctx context.Context, s3 *s3Config, nodeID, passw
 	if _, err := drSiteSnapshotRoot(ctx, repo, env, point.Files, site.Name, siteType.HasDatabase()); err != nil {
 		return point, err
 	}
-	if err := verifyDRSiteData(ctx, repo, env); err != nil {
+	if err := verifyDRRepositoryData(ctx, repo, env); err != nil {
 		return point, err
 	}
 	return point, nil
@@ -140,13 +140,13 @@ func drSiteRepo(s3 *s3Config, nodeID, password string, siteID int64) (string, []
 	return repo, resticEnv(password, s3)
 }
 
-// verifyDRSiteData checks the repository and reads its data packs without
+// verifyDRRepositoryData checks the repository and reads its data packs without
 // materializing a restore. A structural check alone does not read pack data.
-func verifyDRSiteData(ctx context.Context, repo string, env []string) error {
+func verifyDRRepositoryData(ctx context.Context, repo string, env []string) error {
 	check := exec.CommandContext(ctx, resticBin, "-r", repo, "check", "--read-data")
 	check.Env = env
 	if err := check.Run(); err != nil {
-		return fmt.Errorf("verify site repository data: %w", err)
+		return fmt.Errorf("verify recovery repository data: %w", err)
 	}
 	return nil
 }
@@ -276,7 +276,7 @@ func (m *Manager) retainedDRSite(ctx context.Context, s3 *s3Config, nodeID, pass
 			return point, fmt.Errorf("verify retained site recovery snapshot: %w", err)
 		}
 	}
-	if err := verifyDRSiteData(ctx, repo, env); err != nil {
+	if err := verifyDRRepositoryData(ctx, repo, env); err != nil {
 		return point, err
 	}
 	return point, nil

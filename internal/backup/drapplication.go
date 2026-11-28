@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -102,11 +103,15 @@ func (m *Manager) SnapshotDisasterRecovery(ctx context.Context, report func(DRSi
 		return "", errors.New("Restic returned no application disaster recovery snapshot")
 	}
 
-	// Restore only the candidate snapshot and verify its contents before any
-	// previously verified snapshots can be retired.
-	verify := exec.CommandContext(ctx, resticBin, "-r", repo, "restore", summary.ID, "--target", filepath.Join(dir, "verify"), "--verify")
-	verify.Env = env
-	if err := verify.Run(); err != nil {
+	// Confirm the exact candidate is present before reading the repository data.
+	snapshots, err := listResticSnapshots(ctx, repo, env)
+	if err != nil {
+		return "", fmt.Errorf("list application recovery snapshots: %w", err)
+	}
+	if !slices.ContainsFunc(snapshots, func(snapshot resticSnapshot) bool { return snapshot.ID == summary.ID }) {
+		return "", errors.New("application disaster recovery snapshot is missing from the repository")
+	}
+	if err := verifyDRRepositoryData(ctx, repo, env); err != nil {
 		// A candidate backup is not a recovery point until verification succeeds.
 		if ctx.Err() == nil {
 			remove := exec.CommandContext(ctx, resticBin, "-r", repo, "forget", summary.ID)
