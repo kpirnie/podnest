@@ -112,6 +112,12 @@ func (m *Manager) RunDRRestore(ctx context.Context, retry bool, name string, reb
 		return err
 	}
 	defer lock.Close()
+	if err := m.initDRSwaps(ctx); err != nil {
+		return err
+	}
+	if err := m.cleanCommittedDRSwaps(ctx); err != nil {
+		return err
+	}
 	status, err := m.DRRestoreStatus(ctx)
 	if err != nil {
 		return err
@@ -190,17 +196,10 @@ func (m *Manager) restoreDRRecord(ctx context.Context, s3 *s3Config, id, passwor
 		err = errors.New("site identity has changed since the recovery point")
 	}
 	if err == nil {
-		err = m.restoreDRSite(ctx, s3, id, password, site, point, originalStatus, rebuild)
+		err = m.resumeDRSwap(ctx, site)
 	}
-	if err != nil && site != nil && site.Name == entry.Name {
-		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		pod := podman.PodName(site.Name)
-		if stopErr := m.podman.StopPod(cleanup, pod); stopErr != nil {
-			if exists, inspectErr := m.podman.PodExists(cleanup, pod); inspectErr == nil && exists {
-				err = errors.Join(err, m.podman.RemovePod(cleanup, pod))
-			}
-		}
-		cancel()
+	if err == nil {
+		err = m.restoreDRSite(ctx, s3, id, password, site, point, originalStatus, rebuild)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -243,7 +242,12 @@ func (m *Manager) restoreDRSite(ctx context.Context, s3 *s3Config, id, password 
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	journaled := false
+	defer func() {
+		if !journaled {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	restore := exec.CommandContext(ctx, resticBin, "-r", repo, "restore", point.Files+":"+source, "--target", dir, "--verify")
 	restore.Env = env
 	if err := restore.Run(); err != nil {
@@ -257,12 +261,9 @@ func (m *Manager) restoreDRSite(ctx context.Context, s3 *s3Config, id, password 
 	if err != nil {
 		return err
 	}
-	keepPrevious := false
 	defer func() {
-		if !keepPrevious {
-			if err := os.RemoveAll(previous); err != nil {
-				logger.Warn("DR cleanup of %s: %v", previous, err)
-			}
+		if !journaled {
+			_ = os.RemoveAll(previous)
 		}
 	}()
 	stagedSQL := filepath.Join(previous, "incoming.sql")
@@ -272,8 +273,34 @@ func (m *Manager) restoreDRSite(ctx context.Context, s3 *s3Config, id, password 
 		}
 	}
 
-	// Keep the previous tree, including the database data, until recovery
-	// is complete. A failed replacement is detached before moving it back.
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	hadTree, err := drSwapPathExists(root, site.Name)
+	if err != nil {
+		return err
+	}
+	swap := drSiteSwap{siteID: site.ID, stage: filepath.Base(dir), previous: filepath.Base(previous), hadTree: hadTree}
+	if err := syncDRSwapDirs(root, swap.previous); err != nil {
+		return err
+	}
+	if err := m.recordDRSwap(ctx, swap); err != nil {
+		return err
+	}
+	journaled = true
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err != nil {
+			if rollbackErr := m.rollbackDRSwap(cleanup, root, site.Name, swap); rollbackErr != nil {
+				err = errors.Join(err, fmt.Errorf("DR rollback incomplete; recovery files retained in %s: %w", previous, rollbackErr))
+			}
+		} else if cleanupErr := m.cleanDRSwap(cleanup, root, swap); cleanupErr != nil {
+			logger.Warn("DR cleanup of committed site %s: %v", site.Name, cleanupErr)
+		}
+	}()
 
 	pod := podman.PodName(site.Name)
 	exists, err := m.podman.PodExists(ctx, pod)
@@ -285,51 +312,14 @@ func (m *Manager) restoreDRSite(ctx context.Context, s3 *s3Config, id, password 
 			return err
 		}
 	}
-	root, err := os.OpenRoot(base)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	oldPath := filepath.Join(filepath.Base(previous), "site")
-	oldExists := false
-	if _, err := root.Lstat(site.Name); err == nil {
-		if err := root.Rename(site.Name, oldPath); err != nil {
+	if swap.hadTree {
+		if err := root.Rename(site.Name, filepath.Join(swap.previous, "site")); err != nil {
 			return err
 		}
-		oldExists = true
-	} else if !os.IsNotExist(err) {
+	}
+	if err := root.Rename(swap.stage, site.Name); err != nil {
 		return err
 	}
-	installed := false
-	defer func() {
-		if err == nil {
-			return
-		}
-		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		var rollbackErr error
-		if installed {
-			exists, inspectErr := m.podman.PodExists(rollbackCtx, pod)
-			rollbackErr = inspectErr
-			if rollbackErr == nil && exists {
-				rollbackErr = m.podman.RemovePod(rollbackCtx, pod)
-			}
-			if rollbackErr == nil {
-				rollbackErr = root.Rename(site.Name, filepath.Join(filepath.Base(previous), "failed-site"))
-			}
-		}
-		if oldExists && rollbackErr == nil {
-			rollbackErr = root.Rename(oldPath, site.Name)
-		}
-		if rollbackErr != nil {
-			keepPrevious = true
-			err = errors.Join(err, fmt.Errorf("DR rollback failed; recovery files retained in %s: %w", previous, rollbackErr))
-		}
-	}()
-	if err := root.Rename(filepath.Base(dir), site.Name); err != nil {
-		return err
-	}
-	installed = true
 
 	siteDir := filepath.Join(base, site.Name)
 	m.fixPostRestorePerms(siteDir, site.ID)
@@ -355,7 +345,13 @@ func (m *Manager) restoreDRSite(ctx context.Context, s3 *s3Config, id, password 
 	if err := db.UpdateSiteStatus(m.db, site.ID, finalStatus); err != nil {
 		return err
 	}
-	return os.Chmod(siteDir, 0755)
+	if err := os.Chmod(siteDir, 0755); err != nil {
+		return err
+	}
+	if err := syncDRSwapDirs(root, swap.previous); err != nil {
+		return err
+	}
+	return m.commitDRSwap(ctx, swap.siteID)
 }
 
 func drSiteSnapshotRoot(ctx context.Context, repo string, env []string, snapshotID, name string, database bool) (string, error) {
