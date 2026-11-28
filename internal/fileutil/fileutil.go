@@ -149,3 +149,6 @@ func ChownTree(root string, uid int) {
 		return nil
 	})
 }
+
+// LogRotationTimestamp encodes the UTC handoff time in detached log names.
+const LogRotationTimestamp = "2006-01-02T150405.000000000Z"

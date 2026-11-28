@@ -236,44 +236,7 @@ func (h *Handler) apiSiteWAFLog(w http.ResponseWriter, r *http.Request) {
 		logger.Error("apiSiteWAFLog: open for live tail: %v", err)
 		return
 	}
-	defer f.Close()
-
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
-		logger.Error("apiSiteWAFLog: seek: %v", err)
-		return
-	}
-
-	reader := bufio.NewReader(f)
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	logger.Debug("apiSiteWAFLog: live streaming waf.log for site %d domains=%v", site.ID, domains)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			for {
-				line, err := reader.ReadString('\n')
-				if len(line) > 0 {
-					line = strings.TrimRight(line, "\r\n")
-
-					// per-site log is already scoped — no domain filtering needed
-					if err := conn.WriteMessage(websocket.TextMessage, []byte(line)); err != nil {
-						return
-					}
-				}
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					logger.Error("apiSiteWAFLog: read error: %v", err)
-					return
-				}
-			}
-		}
-	}
+	followLog(ctx, conn, wafLogPath, f)
 }
 
 // keepalive starts the read loop and pinger every log stream needs, returning
@@ -447,43 +410,7 @@ func (h *Handler) apiSiteProxyLog(w http.ResponseWriter, r *http.Request) {
 		logger.Error("apiSiteProxyLog: open for live tail: %v", err)
 		return
 	}
-	defer f.Close()
-
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
-		logger.Error("apiSiteProxyLog: seek: %v", err)
-		return
-	}
-
-	reader := bufio.NewReader(f)
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	logger.Debug("apiSiteProxyLog: live streaming %s for site %d", logPath, site.ID)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			for {
-				line, err := reader.ReadString('\n')
-				if len(line) > 0 {
-					line = strings.TrimRight(line, "\r\n")
-					// per-site log is already scoped — write every line
-					if err := conn.WriteMessage(websocket.TextMessage, []byte(line)); err != nil {
-						return
-					}
-				}
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					logger.Error("apiSiteProxyLog: read error: %v", err)
-					return
-				}
-			}
-		}
-	}
+	followLog(ctx, conn, logPath, f)
 }
 
 // apiGlobalProxyLog streams the global proxy-access.log via WebSocket — admin only.
@@ -522,42 +449,7 @@ func (h *Handler) apiGlobalProxyLog(w http.ResponseWriter, r *http.Request) {
 		logger.Error("apiGlobalProxyLog: open for live tail: %v", err)
 		return
 	}
-	defer f.Close()
-
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
-		logger.Error("apiGlobalProxyLog: seek: %v", err)
-		return
-	}
-
-	reader := bufio.NewReader(f)
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	logger.Debug("apiGlobalProxyLog: live streaming proxy-access.log")
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			for {
-				line, err := reader.ReadString('\n')
-				if len(line) > 0 {
-					line = strings.TrimRight(line, "\r\n")
-					if err := conn.WriteMessage(websocket.TextMessage, []byte(line)); err != nil {
-						return
-					}
-				}
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					logger.Error("apiGlobalProxyLog: read error: %v", err)
-					return
-				}
-			}
-		}
-	}
+	followLog(ctx, conn, logPath, f)
 }
 
 // apiGlobalWAFLog streams the global waf.log via WebSocket — admin only.
@@ -596,41 +488,61 @@ func (h *Handler) apiGlobalWAFLog(w http.ResponseWriter, r *http.Request) {
 		logger.Error("apiGlobalWAFLog: open for live tail: %v", err)
 		return
 	}
-	defer f.Close()
+	followLog(ctx, conn, logPath, f)
+}
 
+// followLog drains the old file before following its replacement at offset zero.
+func followLog(ctx context.Context, conn *websocket.Conn, path string, f *os.File) {
+	defer func() { f.Close() }()
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
-		logger.Error("apiGlobalWAFLog: seek: %v", err)
+		logger.Error("logs: seek %s: %v", path, err)
 		return
 	}
-
+	current, err := f.Stat()
+	if err != nil {
+		logger.Error("logs: stat %s: %v", path, err)
+		return
+	}
 	reader := bufio.NewReader(f)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-
-	logger.Debug("apiGlobalWAFLog: live streaming waf.log")
-
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			for {
-				line, err := reader.ReadString('\n')
-				if len(line) > 0 {
-					line = strings.TrimRight(line, "\r\n")
-					if err := conn.WriteMessage(websocket.TextMessage, []byte(line)); err != nil {
-						return
-					}
-				}
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					logger.Error("apiGlobalWAFLog: read error: %v", err)
+		}
+		for {
+			line, err := reader.ReadString('\n')
+			if len(line) > 0 {
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(strings.TrimRight(line, "\r\n"))); err != nil {
 					return
 				}
 			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				logger.Error("logs: read %s: %v", path, err)
+				return
+			}
 		}
+		info, err := os.Stat(path)
+		if err != nil || os.SameFile(current, info) {
+			continue
+		}
+		next, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		info, err = next.Stat()
+		if err != nil || os.SameFile(current, info) {
+			next.Close()
+			continue
+		}
+		f.Close()
+		f, current = next, info
+		reader.Reset(f)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"podnest/internal/apiutil"
 	"podnest/internal/auth"
 	"podnest/internal/db"
+	"podnest/internal/fileutil"
 	"podnest/internal/logger"
 	"podnest/internal/models"
 	"podnest/internal/modules"
@@ -477,9 +479,35 @@ func (h *Handler) scopeLogSources(scope string, sites []*models.Site) []trafficS
 
 func (h *Handler) siteTrafficSource(site *models.Site) trafficSource {
 	return trafficSource{
-		path: fmt.Sprintf("%s/sites/%s/logs/access.log", h.AppPath, site.Name),
+		path:   fmt.Sprintf("%s/sites/%s/logs/access.log", h.AppPath, site.Name),
 		siteID: site.ID,
 	}
+}
+
+// trafficLogFiles includes detached access logs that can contain matching
+// records, ordered from the oldest detached file to the active file.
+func trafficLogFiles(source trafficSource, cutoff time.Time) []trafficSource {
+	dir, base := filepath.Split(source.path)
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		logger.Warn("stats: list rotated logs: %v", err)
+	}
+	var files []trafficSource
+	for _, entry := range entries {
+		stamp, ok := strings.CutPrefix(entry.Name(), base+".")
+		if !ok || !entry.Type().IsRegular() {
+			continue
+		}
+		stamp, ok = strings.CutSuffix(stamp, ".pending")
+		if !ok {
+			continue
+		}
+		rotated, err := time.Parse(fileutil.LogRotationTimestamp, stamp)
+		if err == nil && !rotated.Before(cutoff) {
+			files = append(files, trafficSource{path: filepath.Join(dir, entry.Name()), siteID: source.siteID})
+		}
+	}
+	return append(files, source)
 }
 
 // siteDomainsFor returns the registered domain strings for any site type.
@@ -720,7 +748,11 @@ func parseDrilldown(ctx context.Context, sources []trafficSource, hour, statusCl
 
 	// one unreadable site log must not fail the whole drilldown — log it and
 	// move on; only a cancelled request aborts the scan
-	for _, src := range sources {
+	var files []trafficSource
+	for _, source := range sources {
+		files = append(files, trafficLogFiles(source, hourTime)...)
+	}
+	for _, src := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}

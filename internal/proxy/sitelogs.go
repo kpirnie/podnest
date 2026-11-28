@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -24,14 +25,12 @@ type accessLogEntry struct {
 	waf      bool
 }
 
-// closeReq asks the drain to release a rotated log's handles — a site's cached
-// pair is closed and forgotten, the global pair is reopened in place.
-// Rotation compresses and unlinks the file; without this the drain keeps
-// writing to the unlinked inode, losing every line after the first rotation
-// and leaking a descriptor per rotation per site.
+// closeReq asks the drain to evict log handles or detach a file for rotation.
 type closeReq struct {
-	siteID int64
-	done   chan struct{}
+	siteID   int64
+	path     string
+	detached string
+	done     chan error
 }
 
 // enqueueWAFLog is the wafLogSink implementation handed to the WAF engine.
@@ -90,23 +89,35 @@ func (p *Proxy) siteLogFile(cache *sync.Map, siteID int64, siteName, logType str
 	return f
 }
 
-// ReopenLogs releases the log handles a rotation is about to invalidate,
-// blocking until the drain has done so. Callers must invoke this before
-// removing or renaming the underlying files. A site's cached handles are
-// closed and evicted; siteID 0 means the global pair, which is reopened in
-// place because those handles are fields owned by Shutdown, not cache entries.
+// ReopenLogs evicts cached log handles after a site is removed.
 func (p *Proxy) ReopenLogs(siteID int64) {
-	if p == nil || p.logCloseCh == nil || siteID < 0 {
-		return
+	if err := p.requestLogClose(closeReq{siteID: siteID}); err != nil {
+		logger.Warn("proxy: ReopenLogs failed siteID=%d: %v", siteID, err)
 	}
+}
 
-	done := make(chan struct{})
-	select {
-	case p.logCloseCh <- closeReq{siteID: siteID, done: done}:
-		<-done
-	case <-time.After(5 * time.Second):
-		logger.Warn("proxy: ReopenLogs timed out siteID=%d", siteID)
+// DetachLog renames the active file on the log writer and releases its handle.
+// Future entries open the active path again. The detached file can be compressed
+// independently of incoming traffic.
+func (p *Proxy) DetachLog(siteID int64, path, detached string) error {
+	return p.requestLogClose(closeReq{siteID: siteID, path: path, detached: detached})
+}
+
+func (p *Proxy) requestLogClose(req closeReq) error {
+	if p == nil || p.logCloseCh == nil || req.siteID < 0 {
+		return fmt.Errorf("log writer unavailable")
 	}
+	req.done = make(chan error, 1)
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case p.logCloseCh <- req:
+	case <-p.accessLogDone:
+		return fmt.Errorf("log writer stopped")
+	case <-timer.C:
+		return fmt.Errorf("timed out waiting for log writer")
+	}
+	return <-req.done
 }
 
 // drainAccessLogs is the sole writer of every access log file. Running all
@@ -119,19 +130,7 @@ func (p *Proxy) drainAccessLogs() {
 	for {
 		select {
 		case req := <-p.logCloseCh:
-			// siteID 0 is the global pair — those handles are fields, not
-			// cache entries, so they are reopened rather than dropped
-			if req.siteID == 0 {
-				p.reopenGlobalLogs()
-				close(req.done)
-				continue
-			}
-			for _, cache := range []*sync.Map{&p.siteAccessLogs, &p.siteWAFLogs} {
-				if v, ok := cache.LoadAndDelete(req.siteID); ok {
-					v.(*os.File).Close()
-				}
-			}
-			close(req.done)
+			req.done <- p.closeLogHandles(req)
 		case e, ok := <-p.accessLogCh:
 			if !ok {
 				return
@@ -139,6 +138,43 @@ func (p *Proxy) drainAccessLogs() {
 			p.writeLogEntry(e)
 		}
 	}
+}
+
+// closeLogHandles runs on the drain, which owns the open handles.
+func (p *Proxy) closeLogHandles(req closeReq) error {
+	if req.path != "" {
+		if err := os.Rename(req.path, req.detached); err != nil {
+			return err
+		}
+		defer func() {
+			f, err := os.OpenFile(req.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
+			if err != nil {
+				logger.Error("proxy: reopen log %s: %v", req.path, err)
+				return
+			}
+			f.Close()
+		}()
+	}
+
+	if req.siteID > 0 {
+		for _, cache := range []*sync.Map{&p.siteAccessLogs, &p.siteWAFLogs} {
+			if v, ok := cache.Load(req.siteID); ok {
+				f := v.(*os.File)
+				if req.path == "" || filepath.Clean(f.Name()) == req.path {
+					cache.Delete(req.siteID)
+					f.Close()
+				}
+			}
+		}
+		return nil
+	}
+	for _, f := range []**os.File{&p.accessLog, &p.wafLog} {
+		if *f != nil && (req.path == "" || filepath.Clean((*f).Name()) == req.path) {
+			(*f).Close()
+			*f = nil
+		}
+	}
+	return nil
 }
 
 // writeLogEntry resolves the target handle and writes one queued line.
@@ -160,14 +196,20 @@ func (p *Proxy) writeLogEntry(e accessLogEntry) {
 		return
 	}
 
-	global := p.accessLog
+	global, name := &p.accessLog, "proxy-access.log"
 	if e.waf {
-		global = p.wafLog
+		global, name = &p.wafLog, "waf.log"
 	}
-	if global == nil {
-		return
+	if *global == nil {
+		path := filepath.Join(p.appPath, "logs", name)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
+		if err != nil {
+			logger.Error("proxy: open global log %s: %v", path, err)
+			return
+		}
+		*global = f
 	}
-	if _, err := global.WriteString(e.line); err != nil {
+	if _, err := (*global).WriteString(e.line); err != nil {
 		logger.Error("proxy: global log write failed: %v", err)
 	}
 }
@@ -204,31 +246,5 @@ func (p *Proxy) writeAccessLog(r *http.Request, status, bytes int, start time.Ti
 	case p.accessLogCh <- accessLogEntry{siteID: siteID, siteName: siteName, line: line}:
 	default:
 		logger.Warn("proxy: access log channel full — line dropped siteID=%d", siteID)
-	}
-}
-
-// reopenGlobalLogs closes and reopens the two global log handles after the
-// rotator has unlinked the originals. Runs on the drain goroutine, which is
-// the sole writer of both, so no lock is needed.
-func (p *Proxy) reopenGlobalLogs() {
-	for _, l := range []struct {
-		f    **os.File
-		name string
-	}{
-		{&p.accessLog, "proxy-access.log"},
-		{&p.wafLog, "waf.log"},
-	} {
-		if *l.f == nil {
-			continue
-		}
-		path := (*l.f).Name()
-		(*l.f).Close()
-		*l.f = nil
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
-		if err != nil {
-			logger.Error("proxy: reopen %s failed: %v", l.name, err)
-			continue
-		}
-		*l.f = f
 	}
 }

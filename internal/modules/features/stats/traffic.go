@@ -94,7 +94,11 @@ func loadTrafficStats(ctx context.Context, scope string, sources []trafficSource
 		total := &trafficCounts{}
 		defer total.rankings.close()
 		complete := true
+		var files []trafficSource
 		for _, source := range sources {
+			files = append(files, trafficLogFiles(source, window.Add(-24*time.Hour))...)
+		}
+		for _, source := range files {
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
@@ -126,7 +130,7 @@ func loadTrafficStats(ctx context.Context, scope string, sources []trafficSource
 			if counts == nil {
 				continue
 			}
-			if len(sources) == 1 {
+			if len(files) == 1 {
 				size := 0
 				if !complete {
 					size = -1

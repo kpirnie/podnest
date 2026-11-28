@@ -409,16 +409,9 @@ func (s *Server) reconcilePods() {
 	s.stats.setStates(states)
 }
 
-// rotateLogs compresses access and WAF logs older than 2 days and deletes
-// archives older than 7 days. Runs daily at midnight.
+// rotateLogs detaches and archives nonempty access and WAF logs at local
+// midnight and deletes their archives after seven days.
 func (s *Server) rotateLogs() {
-	// wait until next midnight to start, then tick every 24h
-	now := time.Now()
-	next := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
-	if !s.sleep(time.Until(next)) {
-		return
-	}
-
 	run := func() {
 		// collect all log directories to rotate, pairing each site's directory
 		// with the ID whose cached handles have to be released first
@@ -450,78 +443,92 @@ func (s *Server) rotateLogs() {
 			if t.siteID == 0 {
 				names = []string{"proxy-access.log", "waf.log"}
 			}
-			siteID := t.siteID
-			rotateLogDir(t.dir, names, func() {
-				s.proxy.ReopenLogs(siteID)
+			rotateLogDir(t.dir, names, func(path, detached string) error {
+				return s.proxy.DetachLog(t.siteID, path, detached)
 			})
 		}
 	}
-
-	run()
-	ticker := time.NewTicker(24 * time.Hour)
-	defer ticker.Stop()
-	for s.tick(ticker) {
+	for {
+		now := time.Now()
+		next := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
+		if !s.sleep(time.Until(next)) {
+			return
+		}
 		run()
 	}
 }
 
-// rotateLogDir compresses and prunes log files in a directory. onRotate, when
-// non-nil, is called after compression and before the original is unlinked so
-// the proxy can release its cached handle — otherwise it keeps writing to a
-// dead inode.
-func rotateLogDir(dir string, names []string, onRotate func()) {
-	cutoffRotate := time.Now().AddDate(0, 0, -2)
-	cutoffDelete := time.Now().AddDate(0, 0, -7)
-
+// rotateLogDir archives detached files, including leftovers from failed runs.
+func rotateLogDir(dir string, names []string, detach func(path, detached string) error) {
+	const timestamp = fileutil.LogRotationTimestamp
+	const pending = ".pending"
+	const archive = ".tar.gz"
+	now := time.Now()
+	cutoff := now.AddDate(0, 0, -7)
+	trafficCutoff := now.Add(-24 * time.Hour)
 	for _, name := range names {
-		path := dir + "/" + name
-		info, err := os.Stat(path)
+		path := filepath.Join(dir, name)
+		info, err := os.Lstat(path)
 		if err != nil {
-			continue // file does not exist yet
+			if !os.IsNotExist(err) {
+				logger.Error("rotateLogs: stat %s: %v", path, err)
+			}
+			continue
 		}
-
-		// rotate if the file is older than 2 days
-		if info.ModTime().Before(cutoffRotate) {
-			dateSuffix := info.ModTime().Format("2006-01-02")
-			base := strings.TrimSuffix(name, ".log")
-			archivePath := fmt.Sprintf("%s/%s-%s.tar.gz", dir, base, dateSuffix)
-
-			if err := compressLogFile(path, archivePath); err != nil {
-				logger.Error("rotateLogs: compress %s: %v", path, err)
-				continue
-			}
-			// release any cached handle before the inode goes away
-			if onRotate != nil {
-				onRotate()
-			}
-			if err := os.Remove(path); err != nil {
-				logger.Error("rotateLogs: remove %s after compress: %v", path, err)
-			}
-			logger.Debug("rotateLogs: rotated %s → %s", path, archivePath)
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			continue
+		}
+		detached := path + "." + time.Now().UTC().Format(timestamp) + pending
+		if err := detach(path, detached); err != nil {
+			logger.Error("rotateLogs: detach %s: %v", path, err)
 		}
 	}
-
-	// delete archives older than 7 days
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		logger.Error("rotateLogs: readdir %s: %v", dir, err)
 		return
 	}
 	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".tar.gz") {
+		if !entry.Type().IsRegular() {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		if info.ModTime().Before(cutoffDelete) {
-			p := dir + "/" + entry.Name()
-			if err := os.Remove(p); err != nil {
-				logger.Error("rotateLogs: delete old archive %s: %v", p, err)
-				continue
+		filename := entry.Name()
+		for _, name := range names {
+			base := strings.TrimSuffix(name, ".log")
+			if stamp, ok := strings.CutPrefix(filename, name+"."); ok && strings.HasSuffix(stamp, pending) {
+				stamp = strings.TrimSuffix(stamp, pending)
+				rotated, err := time.Parse(timestamp, stamp)
+				if err != nil {
+					break
+				}
+				// Keep access logs seekable while they can contribute to traffic stats.
+				if name != "waf.log" && rotated.After(trafficCutoff) {
+					break
+				}
+				path := filepath.Join(dir, filename)
+				dst := filepath.Join(dir, base+"-"+stamp+archive)
+				if err := compressLogFile(path, dst, name); err != nil {
+					logger.Error("rotateLogs: compress %s: %v", path, err)
+				} else if err := os.Remove(path); err != nil {
+					logger.Error("rotateLogs: remove archived log %s: %v", path, err)
+				}
+				break
 			}
-			logger.Debug("rotateLogs: deleted old archive %s", p)
+			if stamp, ok := strings.CutPrefix(filename, base+"-"); ok && strings.HasSuffix(stamp, archive) {
+				stamp = strings.TrimSuffix(stamp, archive)
+				if _, err := time.Parse(timestamp, stamp); err != nil {
+					if _, err := time.Parse("2006-01-02", stamp); err != nil {
+						break
+					}
+				}
+				info, err := entry.Info()
+				if err == nil && info.ModTime().Before(cutoff) {
+					if err := os.Remove(filepath.Join(dir, filename)); err != nil {
+						logger.Error("rotateLogs: delete old archive %s: %v", filename, err)
+					}
+				}
+				break
+			}
 		}
 	}
 }
@@ -702,42 +709,59 @@ func archiveAuditDay(database *sql.DB, appPath string, day time.Time) error {
 	return nil
 }
 
-// compressLogFile writes src into a .tar.gz archive at dst.
-func compressLogFile(src, dst string) error {
+// compressLogFile publishes a complete archive before its caller removes src.
+func compressLogFile(src, dst, name string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	gz := gzip.NewWriter(out)
-	defer gz.Close()
-
-	tw := tar.NewWriter(gz)
-	defer tw.Close()
-
 	info, err := in.Stat()
 	if err != nil {
 		return err
 	}
+	dir, err := os.Open(filepath.Dir(dst))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	out, err := os.CreateTemp(dir.Name(), ".log-archive-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name())
+	defer out.Close()
 
+	gz := gzip.NewWriter(out)
+	tw := tar.NewWriter(gz)
 	hdr := &tar.Header{
-		Name:    filepath.Base(src),
+		Name:    name,
 		Size:    info.Size(),
-		Mode:    int64(info.Mode()),
+		Mode:    int64(info.Mode().Perm()),
 		ModTime: info.ModTime(),
 	}
 	if err := tw.WriteHeader(hdr); err != nil {
 		return err
 	}
-	_, err = io.Copy(tw, in)
-	return err
+	if _, err := io.Copy(tw, in); err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	if err := gz.Close(); err != nil {
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(out.Name(), dst); err != nil {
+		return err
+	}
+	return dir.Sync()
 }
 
 // pollStats samples resource usage for every running container in a single
