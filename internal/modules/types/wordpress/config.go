@@ -13,7 +13,7 @@ import (
 
 // seedConfigs returns the default config maps for a WordPress site.
 func seedConfigs() map[int]map[string]string {
-	// New WordPress sites target a 512 MiB planning budget. The settings are
+	// Budget 768 MiB per medium WordPress site. The settings are
 	// persisted per site so operators can tune individual workloads.
 	nginx := config.NginxDefaultsForSiteType(models.SiteTypeWordPress)
 	nginx["fastcgi_cache_max_size"] = "24m"
