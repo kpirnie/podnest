@@ -82,19 +82,21 @@ func ListSFTPCreds(db *sql.DB) ([]*models.SFTPCred, error) {
 	return out, rows.Err()
 }
 
-// UpdateSFTPPassword updates the stored password for an SFTP credential
-func UpdateSFTPPassword(db *sql.DB, siteID int64, password string) error {
-	now := time.Now().UTC()
-	_, err := db.Exec(`
-		UPDATE kppn_sftp_creds SET password=?, updated=? WHERE site_id=?`,
-		password, now, siteID,
+// UpdateSFTPPassword saves a rotation only if the resolved credential is unchanged.
+func UpdateSFTPPassword(db *sql.DB, cred *models.SFTPCred, password string) error {
+	res, err := db.Exec(`
+		UPDATE kppn_sftp_creds SET password=?, updated=?
+		WHERE site_id=? AND username=? AND password=?`,
+		password, time.Now().UTC(), cred.SiteID, cred.Username, cred.Password,
 	)
 	if err != nil {
-		logger.Error("UpdateSFTPPassword: %v", err)
 		return err
 	}
-	logger.Debug("SFTP password updated for site %d", siteID)
-	return nil
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return sql.ErrNoRows
+	}
+	return err
 }
 
 // DeleteSFTPCred removes the SFTP credential for a site

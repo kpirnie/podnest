@@ -7,10 +7,13 @@ package sftp
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"podnest/internal/db"
 	"podnest/internal/logger"
@@ -33,6 +36,7 @@ type Manager struct {
 	db          *sql.DB
 	appPath     string
 	hostAppPath string
+	usersMu     sync.Mutex
 
 	// importAsserted records that the backups/import dirs were re-applied
 	// since PodNest started
@@ -68,6 +72,8 @@ func UIDBase() int { return sftpUIDBase }
 // Ensure makes sure the global SFTP container exists and is running.
 // If the container exists but is stopped or crashed, it attempts to start it.
 func (m *Manager) Ensure(ctx context.Context) error {
+	m.usersMu.Lock()
+	defer m.usersMu.Unlock()
 
 	// users.conf is derived state — rebuild it from the credential table so a
 	// lost or truncated file cannot orphan every site's SFTP login
@@ -192,13 +198,15 @@ func (m *Manager) setPassword(ctx context.Context, siteName, password string) er
 		return err
 	}
 	if res.ExitCode != 0 {
-		return fmt.Errorf("chpasswd for %s exited %d: %s", siteName, res.ExitCode, strings.TrimSpace(string(res.Stderr)))
+		return fmt.Errorf("chpasswd for %s exited %d", siteName, res.ExitCode)
 	}
 	return nil
 }
 
 // AddUser adds a user to the running SFTP container with zero downtime
 func (m *Manager) AddUser(ctx context.Context, siteName, password string, uid int) error {
+	m.usersMu.Lock()
+	defer m.usersMu.Unlock()
 
 	// persist the user to users.conf first so it survives container restarts
 	if err := m.appendUsersConf(siteName, password, uid); err != nil {
@@ -257,6 +265,8 @@ func (m *Manager) AddUser(ctx context.Context, siteName, password string, uid in
 
 // RemoveUser removes a user from the running SFTP container with zero downtime
 func (m *Manager) RemoveUser(ctx context.Context, siteName string) error {
+	m.usersMu.Lock()
+	defer m.usersMu.Unlock()
 
 	// remove from users.conf first so the user does not come back on restart
 	if err := m.removeFromUsersConf(siteName); err != nil {
@@ -286,28 +296,60 @@ func (m *Manager) RemoveUser(ctx context.Context, siteName string) error {
 	return nil
 }
 
-// RegeneratePassword updates a user's password with zero downtime
-func (m *Manager) RegeneratePassword(ctx context.Context, siteName, newPassword string) error {
+// RegeneratePassword rotates the live and persisted credential under the
+// same lock as users.conf reconciliation.
+func (m *Manager) RegeneratePassword(ctx context.Context, siteID int64, siteName, newPassword string) error {
+	m.usersMu.Lock()
+	defer m.usersMu.Unlock()
 
-	// update users.conf first so the new password survives container restarts
+	cred, err := db.GetSFTPCredBySite(m.db, siteID)
+	if err != nil {
+		return err
+	}
+	if cred == nil || cred.Username != siteName {
+		return fmt.Errorf("SFTP credential no longer matches the site")
+	}
+	exists, err := m.client.ContainerExists(ctx, GlobalContainerName)
+	if err != nil {
+		return err
+	}
+	var container struct {
+		State struct {
+			Running bool
+		}
+	}
+	if exists {
+		if err := m.client.GetJSON(ctx, "/v4.0.0/libpod/containers/"+GlobalContainerName+"/json", &container); err != nil {
+			return err
+		}
+	}
+	running := container.State.Running
+	if err := m.reconcileUsersConf(); err != nil {
+		return err
+	}
+
+	// Keep the old credential in SQLite until the runtime changes succeed.
+	// A failed write or cancelled request still needs a bounded rollback.
+	rollback := func(cause error) error {
+		confErr := m.reconcileUsersConf()
+		if !running {
+			return errors.Join(cause, confErr)
+		}
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		return errors.Join(cause, confErr, m.setPassword(rollbackCtx, siteName, cred.Password))
+	}
 	if err := m.updateUsersConf(siteName, newPassword); err != nil {
-		logger.Error("failed to update password for %s in users.conf: %v", siteName, err)
-		return err
+		return errors.Join(err, m.reconcileUsersConf())
 	}
-
-	// if the container isn't running, users.conf update is sufficient
-	exists, _ := m.client.ContainerExists(ctx, GlobalContainerName)
-	if !exists {
-		logger.Debug("SFTP container not running, password for %s updated in users.conf only", siteName)
-		return nil
+	if running {
+		if err := m.setPassword(ctx, siteName, newPassword); err != nil {
+			return rollback(err)
+		}
 	}
-
-	// update the password in the running container via chpasswd — no restart needed
-	if err := m.setPassword(ctx, siteName, newPassword); err != nil {
-		logger.Error("sftp RegeneratePassword exec failed for %s: %v", siteName, err)
-		return err
+	if err := db.UpdateSFTPPassword(m.db, cred, newPassword); err != nil {
+		return rollback(err)
 	}
-
 	logger.Debug("SFTP password regenerated for: %s", siteName)
 	return nil
 }
@@ -325,15 +367,14 @@ func (m *Manager) create(ctx context.Context) error {
 		logger.Debug("ensured SFTP directory: %s", d)
 	}
 
-	// create an empty users.conf with a placeholder user so atmoz/sftp
-	// can start before any real sites are provisioned
+	// Keep the bind source present even when no real sites exist.
 	ucPath := base + "/users.conf"
 	if _, err := os.Stat(ucPath); os.IsNotExist(err) {
-		if err := os.WriteFile(ucPath, []byte("# podnest managed sftp users\nplaceholder:placeholder:9999\n"), 0600); err != nil {
+		if err := os.WriteFile(ucPath, []byte("# podnest managed sftp users\n"), 0600); err != nil {
 			logger.Error("failed to create users.conf: %v", err)
 			return err
 		}
-		logger.Debug("created users.conf with placeholder user at %s", ucPath)
+		logger.Debug("created users.conf at %s", ucPath)
 	}
 
 	// create the log file if it does not exist so fail2ban can watch it
@@ -507,8 +548,8 @@ func (m *Manager) updateUsersConf(username, newPassword string) error {
 	return nil
 }
 
-// reconcileUsersConf rewrites users.conf from the credential table, preserving
-// the placeholder entry that owns the sftpusers group
+// reconcileUsersConf rewrites users.conf from the credential table.
+// Callers hold usersMu while changing the live account or bind-mounted file.
 func (m *Manager) reconcileUsersConf() error {
 	if m.db == nil {
 		return nil
@@ -519,8 +560,12 @@ func (m *Manager) reconcileUsersConf() error {
 		return err
 	}
 
+	if err := os.MkdirAll(m.appPath+"/sftp", 0750); err != nil {
+		return err
+	}
+
 	var b strings.Builder
-	b.WriteString("# podnest managed sftp users\nplaceholder:placeholder:9999\n")
+	b.WriteString("# podnest managed sftp users\n")
 	for _, c := range creds {
 		fmt.Fprintf(&b, "%s:%s:%d\n", c.Username, c.Password, c.UID)
 	}

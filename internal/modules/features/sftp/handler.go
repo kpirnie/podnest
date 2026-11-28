@@ -23,14 +23,8 @@ func (m Module) apiRegenerateSFTPPassword(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if err := m.Manager.RegeneratePassword(r.Context(), site.Name, newPassword); err != nil {
+	if err := m.Manager.RegeneratePassword(r.Context(), site.ID, site.Name, newPassword); err != nil {
 		logger.Error("failed to regenerate SFTP password for site %d: %v", site.ID, err)
-		apiutil.Error(w, http.StatusInternalServerError, err)
-		return
-	}
-
-	if err := db.UpdateSFTPPassword(m.DB, site.ID, newPassword); err != nil {
-		logger.Error("failed to persist new SFTP password for site %d: %v", site.ID, err)
 		apiutil.Error(w, http.StatusInternalServerError, err)
 		return
 	}

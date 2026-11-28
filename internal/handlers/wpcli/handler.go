@@ -27,6 +27,11 @@ import (
 // the rootfs is read-only, so it lives on the /tmp tmpfs and reinstalls on demand
 const wpcliContainerPath = "/tmp/wp"
 
+const (
+	wpcliMaxCommandBytes = 64 << 10
+	wpcliCommandWait    = 30 * time.Second
+)
+
 // WPCLIClient is the subset of podman.Client consumed by this handler.
 type WPCLIClient interface {
 	PostJSON(ctx context.Context, path string, body any, out any) error
@@ -77,6 +82,11 @@ func (h *Handler) apiWPCLI(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	// Bound the first message even before the execution timeout starts.
+	conn.SetReadLimit(wpcliMaxCommandBytes)
+	if err := conn.SetReadDeadline(time.Now().Add(wpcliCommandWait)); err != nil {
+		return
+	}
 	_, msg, err := conn.ReadMessage()
 	if err != nil {
 		logger.Error("apiWPCLI: failed to read command for site %d: %v", site.ID, err)
