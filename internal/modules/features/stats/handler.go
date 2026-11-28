@@ -918,17 +918,21 @@ func parseDrilldown(ctx context.Context, sources []trafficSource, hour, statusCl
 	return results, hasMore, nil
 }
 
-// topN returns the top n entries from a count map, sorted descending.
+// topN ranks exact counts while keeping only the entries that can be returned.
 func topN(counts map[string]int, n int) []CountedEntry {
-	entries := make([]CountedEntry, 0, len(counts))
-	for k, v := range counts {
-		entries = append(entries, CountedEntry{Name: k, Count: v})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Count > entries[j].Count
-	})
-	if len(entries) > n {
-		entries = entries[:n]
+	entries := make([]CountedEntry, 0, min(n, len(counts)))
+	for name, count := range counts {
+		pos := sort.Search(len(entries), func(i int) bool {
+			return entries[i].Count < count || (entries[i].Count == count && entries[i].Name > name)
+		})
+		if pos >= n {
+			continue
+		}
+		if len(entries) < n {
+			entries = append(entries, CountedEntry{})
+		}
+		copy(entries[pos+1:], entries[pos:])
+		entries[pos] = CountedEntry{Name: name, Count: count}
 	}
 	return entries
 }
