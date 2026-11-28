@@ -87,6 +87,9 @@ document.addEventListener("click", async (e) => {
         case "flush":
             await siteAction(id, "flush", "Flushing Caches", "Clearing container caches - please wait...");
             break;
+        case "fix-permissions":
+            await fixSitePermissions(btn, id);
+            break;
         case "delete":
             await deleteSite(id);
             break;
@@ -151,6 +154,22 @@ async function siteAction(id, action, title, message) {
     } catch (e) {
         hideProgressModal();
         toast.error(e.message);
+    }
+}
+
+async function fixSitePermissions(btn, id) {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+        if (!await confirm("Fix Permissions", "Repair ownership and permissions for this site?") || !btn.isConnected) return;
+        btn.setAttribute("aria-busy", "true");
+        const result = await api.post(`/sites/${id}/fix-permissions`, undefined, 600000);
+        if (result?.status === "repaired") toast.success("Site permissions repaired");
+    } catch (e) {
+        toast.error(e.name === "AbortError" ? "Permission repair timed out" : e.message);
+    } finally {
+        btn.removeAttribute("aria-busy");
+        btn.disabled = false;
     }
 }
 

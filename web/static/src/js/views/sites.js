@@ -272,6 +272,11 @@ function siteListCard(site, allSites = []) {
                         uk-tooltip="Flush Caches">
                     <span uk-icon="icon: bolt;"></span>
                 </button>
+                <button class="uk-button kp-btn-secondary kp-btn-sm"
+                        data-action="fix-permissions" data-id="${site.ID}"
+                        aria-label="Fix Permissions" uk-tooltip="Fix Permissions">
+                    <span uk-icon="lock" aria-hidden="true"></span>
+                </button>
                 ` : ""}
                 <span class="kp-list-card-spacer"></span>
                 ${!isRP ? `

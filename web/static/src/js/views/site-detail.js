@@ -5,7 +5,7 @@
 "use strict";
 
 import { api } from '../api.js';
-import { confirm, escapeHtml, hideProgressModal, showCloneModal, showProgressModal, showRenameModal, statusBadge } from '../helpers.js';
+import { escapeHtml, hideProgressModal, showCloneModal, showProgressModal, showRenameModal, statusBadge } from '../helpers.js';
 import { showEditSiteModal } from '../modals/edit-site.js';
 import { router } from '../router.js';
 import { toast } from '../toast.js';
@@ -335,7 +335,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
             }
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="restart" data-id="${id}" uk-tooltip="Restart the Site"><span uk-icon="refresh"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="flush" data-id="${id}" uk-tooltip="Flush the Caches"><span uk-icon="bolt"></span></button>
-                <button class="uk-button kp-btn-ghost kp-btn-sm" id="sd-fix-permissions" aria-label="Fix Permissions" uk-tooltip="Fix Permissions"><span uk-icon="lock" aria-hidden="true"></span></button>
+                <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="fix-permissions" data-id="${id}" aria-label="Fix Permissions" uk-tooltip="Fix Permissions"><span uk-icon="lock" aria-hidden="true"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm kp-btn-recreate" id="sd-recreate" uk-tooltip="Recreate &amp; Update the Pod"><span uk-icon="history"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" id="sd-clone" uk-tooltip="Clone the Site"><span uk-icon="move"></span></button>
                 ` : ""}
@@ -498,22 +498,6 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
         }
         return;
     }
-
-    const fixPermissions = root.querySelector("#sd-fix-permissions");
-    fixPermissions.addEventListener("click", async () => {
-        fixPermissions.disabled = true;
-        try {
-            if (!await confirm("Fix Permissions", "Repair ownership and permissions for this site?") || signal.aborted) return;
-            fixPermissions.setAttribute("aria-busy", "true");
-            const result = await api.post(`/sites/${id}/fix-permissions`, undefined, 600000);
-            if (result?.status === "repaired") toast.success("Site permissions repaired");
-        } catch (e) {
-            toast.error(e.name === "AbortError" ? "Permission repair timed out" : e.message);
-        } finally {
-            fixPermissions.removeAttribute("aria-busy");
-            fixPermissions.disabled = false;
-        }
-    });
 
     document.getElementById("sd-recreate").addEventListener("click", async () => {
         showProgressModal("Recreating Pod", "Recreating containers for this site...");
