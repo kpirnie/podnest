@@ -112,7 +112,8 @@ func (m *Manager) ensureRepo(ctx context.Context, site *models.Site) (*models.Ba
 
 // Backup creates a restic snapshot for the given site across all enabled
 // destinations. File tree and DB dump are tagged with a shared run ID so they
-// can be located together at restore time. Returns the created Backup ID.
+// can be located together at restore time. Returns the created backup ID if
+// any destination completed, and records warnings for the others.
 func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (int64, error) {
 
 	// ensure a repo record exists for this site, creating one if needed
@@ -121,15 +122,7 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 		return 0, err
 	}
 
-	// load S3 config if S3 backup is enabled
-	s3, err := m.loadS3Config()
-	if err != nil {
-		return 0, err
-	}
-
-	// with no destination able to run there is nothing to snapshot into, and
-	// callers rely on a nil error meaning a rollback point now exists
-	if !repo.LocalEnabled && !(repo.S3Enabled && s3 != nil) {
+	if !repo.LocalEnabled && !repo.S3Enabled {
 		return 0, fmt.Errorf("backup: no backup destination is enabled for site %s", site.Name)
 	}
 
@@ -160,72 +153,78 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 		filepath.Join(siteDir, "db"),
 	}
 
-	// hold the total size of data added across all repos for this backup run
 	var totalSize int64
 	var backupType int
 	var destinations models.BackupDestinations
-	var retentionErr error
+	var destinationErr, retentionErr error
 
-	// if local backup is enabled, run restic backup for the file tree and DB dump
-	if repo.LocalEnabled {
-		localEnv := resticEnv(repo.RepoPassword, nil)
-		if err := os.MkdirAll(repo.LocalPath, 0750); err != nil {
-			return 0, fmt.Errorf("backup: create local repo dir: %w", err)
+	// A destination is complete only after both its required snapshots exist.
+	// Pruning runs immediately before moving on to the next destination.
+	capture := func(path string, env []string, name string, destination models.BackupDestinations, kind int) error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		logger.Debug("Backup: starting local backup for site %d (%s)", site.ID, site.Name)
-		if err := initRepo(ctx, repo.LocalPath, localEnv); err != nil {
-			return 0, err
+		if err := initRepo(ctx, path, env); err != nil {
+			return err
 		}
-		sz, err := m.backupFiles(ctx, repo.LocalPath, localEnv, includePaths, excludePaths, tag)
+		size, err := m.backupFiles(ctx, path, env, includePaths, excludePaths, tag)
 		if err != nil {
-			return 0, err
+			return err
 		}
-		totalSize += sz
-		if err := m.backupDB(ctx, site, repo.LocalPath, localEnv, tag, siteDir); err != nil {
-			return 0, err
+		if err := m.backupDB(ctx, site, path, env, tag, siteDir); err != nil {
+			return err
 		}
-
-		// apply retention policy and prune
-		if err := m.forgetPrune(ctx, repo.LocalPath, localEnv); err != nil {
-			logger.Warn("Backup: local forget/prune failed for site %d: %v", site.ID, err)
-			retentionErr = errors.Join(retentionErr, fmt.Errorf("local: %w", err))
+		totalSize += size
+		destinations |= destination
+		if backupType == 0 {
+			backupType = kind
 		}
-		backupType = models.BackupTypeLocal
-		destinations |= models.BackupDestinationLocal
+		if err := m.forgetPrune(ctx, path, env); err != nil {
+			logger.Warn("Backup: %s forget/prune failed for site %d: %v", name, site.ID, err)
+			retentionErr = errors.Join(retentionErr, fmt.Errorf("%s: %w", name, err))
+		}
+		return nil
 	}
 
-	// if S3 backup is enabled and configured, run restic backup for the file tree and DB dump
-	if repo.S3Enabled && s3 != nil {
-		s3Repo := s3RepoURL(s3.endpoint, s3.bucket, site.Name)
-		s3Env := resticEnv(repo.RepoPassword, s3)
-		logger.Debug("Backup: starting S3 backup for site %d (%s)", site.ID, site.Name)
-		if err := initRepo(ctx, s3Repo, s3Env); err != nil {
-			return 0, err
+	if repo.LocalEnabled {
+		err := ctx.Err()
+		if err == nil {
+			err = os.MkdirAll(repo.LocalPath, 0750)
 		}
-		sz, err := m.backupFiles(ctx, s3Repo, s3Env, includePaths, excludePaths, tag)
+		if err == nil {
+			err = capture(repo.LocalPath, resticEnv(repo.RepoPassword, nil), "local", models.BackupDestinationLocal, models.BackupTypeLocal)
+		}
 		if err != nil {
-			return 0, err
+			destinationErr = errors.Join(destinationErr, fmt.Errorf("local: %w", err))
 		}
-		totalSize += sz
-		if err := m.backupDB(ctx, site, s3Repo, s3Env, tag, siteDir); err != nil {
-			return 0, err
-		}
+	}
 
-		// apply retention policy and prune
-		if err := m.forgetPrune(ctx, s3Repo, s3Env); err != nil {
-			logger.Warn("Backup: S3 forget/prune failed for site %d: %v", site.ID, err)
-			retentionErr = errors.Join(retentionErr, fmt.Errorf("S3: %w", err))
+	var s3 *s3Config
+	if repo.S3Enabled {
+		err := ctx.Err()
+		if err == nil {
+			s3, err = m.loadS3Config()
+			if err == nil && s3 == nil {
+				err = errors.New("backup destination is enabled but its endpoint or bucket is missing")
+			}
 		}
-		destinations |= models.BackupDestinationS3
-		if backupType == 0 {
-			backupType = models.BackupTypeS3
+		if err == nil {
+			path := s3RepoURL(s3.endpoint, s3.bucket, site.Name)
+			err = capture(path, resticEnv(repo.RepoPassword, s3), "S3", models.BackupDestinationS3, models.BackupTypeS3)
 		}
+		if err != nil {
+			destinationErr = errors.Join(destinationErr, fmt.Errorf("S3: %w", err))
+		}
+	}
+
+	if destinations == 0 {
+		return 0, fmt.Errorf("no backup destination completed: %w", destinationErr)
 	}
 
 	// fetch the site's domains to store with the backup record
 	siteDomains, err := db.GetDomainsBySite(m.db, site.ID)
 	if err != nil {
-		logger.Warn("CreateFinalBackup: failed to fetch domains for site %d: %v", site.ID, err)
+		logger.Warn("Backup: failed to fetch domains for site %d: %v", site.ID, err)
 	}
 	var domainList []string
 	for _, d := range siteDomains {
@@ -247,8 +246,16 @@ func (m *Manager) Backup(ctx context.Context, site *models.Site, label string) (
 		return 0, err
 	}
 
+	var warnings error
+	if destinationErr != nil {
+		logger.Warn("Backup: some destinations failed for site %d: %v", site.ID, destinationErr)
+		warnings = fmt.Errorf("Destination warning: %w", destinationErr)
+	}
 	if retentionErr != nil {
-		_ = db.SetBackupError(m.db, site.ID, fmt.Sprintf("Backup snapshots saved. Retention warning: %v", retentionErr))
+		warnings = errors.Join(warnings, fmt.Errorf("Retention warning: %w", retentionErr))
+	}
+	if warnings != nil {
+		_ = db.SetBackupError(m.db, site.ID, fmt.Sprintf("Backup snapshots saved. %v", warnings))
 	} else {
 		_ = db.ClearBackupError(m.db, site.ID)
 	}
