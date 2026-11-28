@@ -12,61 +12,83 @@ import (
 
 const cacheTTL = 60 * time.Second
 
-// trafficCache holds computed statistics and shares scans for the same scope.
-type trafficCache struct {
-	mu        sync.Mutex
-	entries   map[string]trafficCacheEntry
-	pending   map[string]*trafficScan
-	nextSweep time.Time
+// Cap retained per-log counters while allowing oversized scans to remain exact.
+const trafficSourceCacheBytes = 32 << 20
+
+type trafficCacheKey struct {
+	window time.Time
+	scope  string
+	source trafficSource
 }
 
-type trafficCacheEntry struct {
-	data    *TrafficStats
-	expires time.Time
+type trafficCache[T any] struct {
+	mu      sync.Mutex
+	entries map[trafficCacheKey]trafficCacheEntry[T]
+	pending map[trafficCacheKey]*trafficScan[T]
+	window  time.Time
+	bytes   int
+	limit   int
 }
 
-type trafficScan struct {
+type trafficCacheEntry[T any] struct {
+	data T
+	size int
+}
+
+type trafficScan[T any] struct {
 	done chan struct{}
-	data *TrafficStats
+	data T
 	err  error
 }
 
-var globalCache = &trafficCache{
-	entries: make(map[string]trafficCacheEntry),
-	pending: make(map[string]*trafficScan),
+func newTrafficCache[T any](limit int) *trafficCache[T] {
+	return &trafficCache[T]{
+		entries: make(map[trafficCacheKey]trafficCacheEntry[T]),
+		pending: make(map[trafficCacheKey]*trafficScan[T]),
+		limit:   limit,
+	}
 }
 
-// load returns a fresh result or joins a scan for the same authorized scope.
-func (c *trafficCache) load(ctx context.Context, key string, sources []trafficSource) (*TrafficStats, error) {
+var globalCache = newTrafficCache[*TrafficStats](0)
+var sourceCache = newTrafficCache[*trafficCounts](trafficSourceCacheBytes)
+
+// load returns the current snapshot or joins an in-flight calculation of it.
+// A negative size indicates a usable partial result that must not be cached.
+func (c *trafficCache[T]) load(ctx context.Context, key trafficCacheKey, compute func(context.Context) (T, int, error)) (T, error) {
 	c.mu.Lock()
-	now := time.Now()
-	if !now.Before(c.nextSweep) {
-		for k, entry := range c.entries {
-			if !now.Before(entry.expires) {
-				delete(c.entries, k)
-			}
-		}
-		c.nextSweep = now.Add(cacheTTL)
+	window := time.Now().UTC().Truncate(cacheTTL)
+	if window.After(c.window) {
+		clear(c.entries)
+		c.bytes = 0
+		c.window = window
 	}
-	if entry, ok := c.entries[key]; ok && now.Before(entry.expires) {
+	if entry, ok := c.entries[key]; ok {
 		c.mu.Unlock()
 		return entry.data, nil
 	}
 	scan := c.pending[key]
 	if scan == nil {
-		scan = &trafficScan{done: make(chan struct{})}
+		scan = &trafficScan[T]{done: make(chan struct{})}
 		c.pending[key] = scan
 		// Each waiter can leave independently. Bound the shared scan's lifetime.
 		scanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheTTL)
 		go func() {
 			defer cancel()
-			scan.data, scan.err = parseTrafficLog(scanCtx, sources)
+			data, size, err := compute(scanCtx)
+			if err == nil {
+				err = scanCtx.Err()
+			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			if scan.err == nil {
-				c.entries[key] = trafficCacheEntry{data: scan.data, expires: time.Now().Add(cacheTTL)}
+			scan.data, scan.err = data, err
+			if c.pending[key] == scan {
+				if err == nil && size >= 0 && key.window.Equal(c.window) &&
+					(c.limit == 0 || size <= c.limit-c.bytes) {
+					c.entries[key] = trafficCacheEntry[T]{data: data, size: size}
+					c.bytes += size
+				}
+				delete(c.pending, key)
 			}
-			delete(c.pending, key)
 			close(scan.done)
 		}()
 	}
@@ -74,8 +96,27 @@ func (c *trafficCache) load(ctx context.Context, key string, sources []trafficSo
 
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		var zero T
+		return zero, ctx.Err()
 	case <-scan.done:
 		return scan.data, scan.err
+	}
+}
+
+// evictSite discards per-site snapshots and prevents an older flight from
+// repopulating them. Dashboard keys already reflect the current site set.
+func (c *trafficCache[T]) evictSite(siteID int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, entry := range c.entries {
+		if key.source.siteID == siteID {
+			delete(c.entries, key)
+			c.bytes -= entry.size
+		}
+	}
+	for key := range c.pending {
+		if key.source.siteID == siteID {
+			delete(c.pending, key)
+		}
 	}
 }

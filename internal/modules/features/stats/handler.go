@@ -40,11 +40,11 @@ const (
 	scopePanel = "panel"
 )
 
-// trafficSource is a single access log to aggregate. countSite marks per-site
-// logs whose hosts feed TopSites.
+// trafficSource identifies a per-site or panel access log. A site ID prevents
+// reuse if a site is deleted and a new site takes over the same log path.
 type trafficSource struct {
-	path      string
-	countSite bool
+	path   string
+	siteID int64
 }
 
 // TrafficStats is the parsed result from the proxy access log.
@@ -173,8 +173,8 @@ func (h *Handler) apiSiteTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// per-site log is already filtered — no domain matching needed
-	cacheKey := fmt.Sprintf("site:%d:%s", site.ID, site.Name)
-	stats, err := globalCache.load(r.Context(), cacheKey, []trafficSource{{path: fmt.Sprintf("%s/sites/%s/logs/access.log", h.AppPath, site.Name)}})
+	source := h.siteTrafficSource(site)
+	stats, err := loadTrafficStats(r.Context(), "", []trafficSource{source}, false)
 	if err != nil {
 		logger.Error("stats: traffic parse for site %d: %v", site.ID, err)
 		apiutil.Error(w, http.StatusInternalServerError, err)
@@ -334,7 +334,7 @@ func (h *Handler) apiGlobalTraffic(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cacheKey := "global:" + scope
+	cacheKey := h.AppPath + "|global:" + scope
 	// Bind cached results to the current set of authorized logs, including
 	// site identity so a deleted and recreated site has a separate result.
 	siteKeys := make([]string, 0, len(sites))
@@ -347,7 +347,7 @@ func (h *Handler) apiGlobalTraffic(w http.ResponseWriter, r *http.Request) {
 		cacheKey = fmt.Sprintf("user:%d:%s", user.ID, cacheKey)
 	}
 
-	stats, err := globalCache.load(r.Context(), cacheKey, h.scopeLogSources(scope, sites))
+	stats, err := loadTrafficStats(r.Context(), cacheKey, h.scopeLogSources(scope, sites), true)
 	if err != nil {
 		logger.Error("stats: global traffic parse: %v", err)
 		apiutil.Error(w, http.StatusInternalServerError, err)
@@ -469,13 +469,17 @@ func (h *Handler) scopeLogSources(scope string, sites []*models.Site) []trafficS
 	}
 	if scope == scopeAll || scope == scopeSites {
 		for _, s := range sites {
-			sources = append(sources, trafficSource{
-				path:      fmt.Sprintf("%s/sites/%s/logs/access.log", h.AppPath, s.Name),
-				countSite: true,
-			})
+			sources = append(sources, h.siteTrafficSource(s))
 		}
 	}
 	return sources
+}
+
+func (h *Handler) siteTrafficSource(site *models.Site) trafficSource {
+	return trafficSource{
+		path: fmt.Sprintf("%s/sites/%s/logs/access.log", h.AppPath, site.Name),
+		siteID: site.ID,
+	}
 }
 
 // siteDomainsFor returns the registered domain strings for any site type.
@@ -588,190 +592,6 @@ func seekToCutoff(ctx context.Context, f *os.File, cutoff time.Time) error {
 
 	_, err = f.Seek(best, io.SeekStart)
 	return err
-}
-
-// parseTrafficLog reads every source access log and computes one merged
-// TrafficStats over the last 24 hours. Missing logs are skipped. TopSites is
-// populated only from sources flagged countSite, so panel and unmatched hosts
-// never appear in it.
-func parseTrafficLog(ctx context.Context, sources []trafficSource) (*TrafficStats, error) {
-	now := time.Now().UTC()
-	cutoff := now.Add(-24 * time.Hour)
-
-	type hourData struct{ s2xx, s3xx, s4xx, s5xx int }
-	hourCounts := make(map[string]*hourData)
-	ipCounts := make(map[string]int)
-	uaCounts := make(map[string]int)
-	siteCounts := make(map[string]int)
-	var stats TrafficStats
-
-	// scanSource folds a single log into the shared counters; a closure so the
-	// file handle is released per source rather than held until return
-	scanSource := func(src trafficSource) error {
-		f, err := os.Open(src.path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
-		defer f.Close()
-
-		// skip past everything older than the window before scanning
-		if err := seekToCutoff(ctx, f, cutoff); err != nil {
-			if ctx.Err() != nil {
-				return err
-			}
-			logger.Debug("parseTrafficLog: seek failed on %s, scanning from start: %v", src.path, err)
-			if _, serr := f.Seek(0, io.SeekStart); serr != nil {
-				return serr
-			}
-		}
-
-		scanner := bufio.NewScanner(f)
-
-		scanned := 0
-		for scanner.Scan() {
-			scanned++
-			if scanned&8191 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			line := scanner.Text()
-			if line == "" {
-				continue
-			}
-
-			fields := strings.Fields(line)
-			// format: timestamp method host path status bytes duration clientIP "ua"
-			// minimum 8 fields; WAF lines begin with a WAF action, not a timestamp
-			if len(fields) < 8 {
-				continue
-			}
-
-			// skip WAF log lines — they don't start with an RFC3339 timestamp
-			ts, err := time.Parse(time.RFC3339, fields[0])
-			if err != nil {
-				continue
-			}
-
-			// skip PodNest-blocked requests — they carry a trailing "reason=" token
-			// after the quoted UA; only non-blocked traffic counts toward stats
-			if last := fields[len(fields)-1]; strings.HasPrefix(last, "reason=") && !strings.HasSuffix(last, "\"") {
-				continue
-			}
-
-			host := fields[2]
-
-			// skip static asset requests
-			if isStaticAsset(fields[3]) {
-				continue
-			}
-
-			statusCode, err := strconv.Atoi(fields[4])
-			if err != nil {
-				continue
-			}
-			bytes, err := strconv.ParseInt(fields[5], 10, 64)
-			if err != nil {
-				continue
-			}
-
-			clientIP := fields[7]
-			ua := ""
-			if len(fields) >= 9 {
-				// ua field is quoted; join remaining fields and strip quotes
-				raw := strings.Join(fields[8:], " ")
-				ua = strings.Trim(raw, "\"")
-			}
-
-			// skip anything outside the 24h window
-			if !ts.After(cutoff) {
-				continue
-			}
-
-			// status code buckets
-			switch {
-			case statusCode >= 200 && statusCode < 300:
-				stats.StatusCodes.S2xx++
-			case statusCode >= 300 && statusCode < 400:
-				stats.StatusCodes.S3xx++
-			case statusCode >= 400 && statusCode < 500:
-				stats.StatusCodes.S4xx++
-			case statusCode >= 500:
-				stats.StatusCodes.S5xx++
-			}
-
-			stats.TotalBandwidth += bytes
-			ipCounts[clientIP]++
-			if ua != "" {
-				uaCounts[ua]++
-			}
-			if src.countSite {
-				siteCounts[host]++
-			}
-
-			// hits per hour bucketing
-			hourKey := ts.UTC().Truncate(time.Hour).Format(time.RFC3339)
-			if hourCounts[hourKey] == nil {
-				hourCounts[hourKey] = &hourData{}
-			}
-			switch {
-			case statusCode >= 200 && statusCode < 300:
-				hourCounts[hourKey].s2xx++
-			case statusCode >= 300 && statusCode < 400:
-				hourCounts[hourKey].s3xx++
-			case statusCode >= 400 && statusCode < 500:
-				hourCounts[hourKey].s4xx++
-			case statusCode >= 500:
-				hourCounts[hourKey].s5xx++
-			}
-		}
-
-		return scanner.Err()
-	}
-
-	// one unreadable site log must not blank the whole aggregate — log it and
-	// move on; only a cancelled request aborts the scan
-	for _, src := range sources {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := scanSource(src); err != nil {
-			if ctx.Err() != nil {
-				return nil, err
-			}
-			logger.Error("stats: traffic parse %s: %v", src.path, err)
-		}
-	}
-
-	// build ordered 24-hour buckets (all 24 slots, zero-filled)
-	stats.HitsPerHour = make([]HourBucket, 24)
-	for i := 23; i >= 0; i-- {
-		slot := now.Add(-time.Duration(i) * time.Hour).Truncate(time.Hour)
-		key := slot.UTC().Format(time.RFC3339)
-		d := hourCounts[key]
-		if d == nil {
-			d = &hourData{}
-		}
-		stats.HitsPerHour[23-i] = HourBucket{
-			Hour: key,
-			S2xx: d.s2xx,
-			S3xx: d.s3xx,
-			S4xx: d.s4xx,
-			S5xx: d.s5xx,
-		}
-	}
-
-	stats.TopIPs = topN(ipCounts, 10)
-	stats.TopUAs = topN(uaCounts, 10)
-
-	if len(siteCounts) > 0 {
-		stats.TopSites = topN(siteCounts, 10)
-	}
-
-	return &stats, nil
 }
 
 // drilldownOffset validates a zero-based page index and bounds multiplication.

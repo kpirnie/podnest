@@ -7,7 +7,6 @@ package stats
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"net/http"
 
 	"podnest/internal/auth"
@@ -59,8 +58,7 @@ func (m Module) OnSiteCreate(_ context.Context, _ *models.Site) error { return n
 
 // OnSiteDelete evicts any cached traffic stats for the deleted site.
 func (m Module) OnSiteDelete(_ context.Context, site *models.Site) error {
-	globalCache.mu.Lock()
-	defer globalCache.mu.Unlock()
-	delete(globalCache.entries, fmt.Sprintf("site:%d", site.ID))
+	globalCache.evictSite(site.ID)
+	sourceCache.evictSite(site.ID)
 	return nil
 }
