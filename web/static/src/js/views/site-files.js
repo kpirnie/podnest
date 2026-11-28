@@ -125,26 +125,30 @@ function renderRows(entries) {
         </table>`;
 }
 
+const fileListRequests = new WeakMap();
+
 // loadFilesPanel fetches and renders the listing for the current directory
-export async function loadFilesPanel(id) {
-    const list = document.getElementById("fm-list");
-    const crumb = document.getElementById("fm-breadcrumb");
-    if (!list) return;
+export async function loadFilesPanel(root, id) {
+    const list = root.querySelector("#fm-list");
+    const crumb = root.querySelector("#fm-breadcrumb");
+    if (!list?.isConnected) return;
+    const request = {};
+    fileListRequests.set(list, request);
     list.innerHTML = spinner();
     if (crumb) crumb.innerHTML = renderBreadcrumb();
 
     try {
         const entries = await api.get(`/sites/${id}/files?path=${encodeURIComponent(_cwd)}`);
-        list.innerHTML = renderRows(entries);
+        if (list.isConnected && fileListRequests.get(list) === request && entries) list.innerHTML = renderRows(entries);
     } catch (e) {
-        list.innerHTML = errorState("Failed to list files: " + e.message);
+        if (list.isConnected && fileListRequests.get(list) === request) list.innerHTML = errorState("Failed to list files: " + e.message);
     }
 }
 
 // navigate changes the current directory and reloads the listing
-function navigate(id, path) {
+function navigate(root, id, path) {
     _cwd = path || "";
-    loadFilesPanel(id);
+    loadFilesPanel(root, id);
 }
 
 // fmPrompt shows a single-input modal and resolves with the trimmed value or null
@@ -182,8 +186,8 @@ function fmPrompt(title, label, initial = "") {
 
 // uploadFile streams a single File to the current directory, bypassing the JSON
 // api helper so the raw bytes are sent as the request body
-async function uploadFile(id, file) {
-    const dest = join(_cwd, file.name);
+async function uploadFile(id, file, directory) {
+    const dest = join(directory, file.name);
     const res = await fetch(`/api/sites/${id}/files/upload?path=${encodeURIComponent(dest)}`, {
         method: "POST",
         headers: { "X-CSRF-Token": window.KP?.csrf ?? "" },
@@ -202,37 +206,40 @@ export function wireFilesTab(root, id) {
     // breadcrumb + directory navigation
     root.addEventListener("click", (e) => {
         const crumb = e.target.closest("#fm-breadcrumb a");
-        if (crumb) { e.preventDefault(); navigate(id, crumb.dataset.path); return; }
+        if (crumb) { e.preventDefault(); navigate(root, id, crumb.dataset.path); return; }
         const nav = e.target.closest(".fm-nav");
-        if (nav) { e.preventDefault(); navigate(id, nav.dataset.path); return; }
+        if (nav) { e.preventDefault(); navigate(root, id, nav.dataset.path); return; }
         const edit = e.target.closest(".fm-edit");
-        if (edit) { e.preventDefault(); openEditor(id, edit.dataset.path, edit.dataset.path.split("/").pop()); return; }
+        if (edit) { e.preventDefault(); openEditor(root, id, edit.dataset.path, edit.dataset.path.split("/").pop()); return; }
     });
 
     // toolbar: new file
     root.querySelector("#fm-new-file")?.addEventListener("click", async () => {
+        const directory = _cwd;
         const name = await fmPrompt("New File", "File name");
-        if (!name) return;
-        try { await api.post(`/sites/${id}/files/file`, { path: join(_cwd, name) }); loadFilesPanel(id); }
+        if (!name || !root.isConnected) return;
+        try { await api.post(`/sites/${id}/files/file`, { path: join(directory, name) }); loadFilesPanel(root, id); }
         catch (err) { toast.error(err.message); }
     });
 
     // toolbar: new folder
     root.querySelector("#fm-new-dir")?.addEventListener("click", async () => {
+        const directory = _cwd;
         const name = await fmPrompt("New Folder", "Folder name");
-        if (!name) return;
-        try { await api.post(`/sites/${id}/files/dir`, { path: join(_cwd, name) }); loadFilesPanel(id); }
+        if (!name || !root.isConnected) return;
+        try { await api.post(`/sites/${id}/files/dir`, { path: join(directory, name) }); loadFilesPanel(root, id); }
         catch (err) { toast.error(err.message); }
     });
 
     // toolbar: upload (one or more files)
     root.querySelector("#fm-upload")?.addEventListener("change", async (e) => {
+        const directory = _cwd;
         const files = [...e.target.files];
         if (!files.length) return;
         try {
-            for (const f of files) await uploadFile(id, f);
+            for (const f of files) await uploadFile(id, f, directory);
             toast.success(files.length === 1 ? "File uploaded" : `${files.length} files uploaded`);
-            loadFilesPanel(id);
+            loadFilesPanel(root, id);
         } catch (err) {
             toast.error(err.message);
         } finally {
@@ -241,43 +248,44 @@ export function wireFilesTab(root, id) {
     });
 
     // toolbar: refresh
-    root.querySelector("#fm-refresh")?.addEventListener("click", () => loadFilesPanel(id));
+    root.querySelector("#fm-refresh")?.addEventListener("click", () => loadFilesPanel(root, id));
 
     // row actions: chmod / rename / copy / delete
     root.addEventListener("click", async (e) => {
         const tr = e.target.closest("tr[data-path]");
         if (!tr) return;
+        const directory = _cwd;
         const relPath = tr.dataset.path;
         const name = tr.dataset.name;
 
         if (e.target.closest(".fm-chmod")) {
             const mode = await fmPrompt("Permissions", `Octal mode for "${name}"`, tr.dataset.mode);
-            if (!mode) return;
-            try { await api.patch(`/sites/${id}/files/chmod`, { path: relPath, mode }); loadFilesPanel(id); }
+            if (!mode || !root.isConnected) return;
+            try { await api.patch(`/sites/${id}/files/chmod`, { path: relPath, mode }); loadFilesPanel(root, id); }
             catch (err) { toast.error(err.message); }
             return;
         }
 
         if (e.target.closest(".fm-rename")) {
             const next = await fmPrompt("Rename / Move", "New path (relative to current folder)", name);
-            if (!next || next === name) return;
-            try { await api.post(`/sites/${id}/files/move`, { src: relPath, dst: join(_cwd, next) }); loadFilesPanel(id); }
+            if (!next || next === name || !root.isConnected) return;
+            try { await api.post(`/sites/${id}/files/move`, { src: relPath, dst: join(directory, next) }); loadFilesPanel(root, id); }
             catch (err) { toast.error(err.message); }
             return;
         }
 
         if (e.target.closest(".fm-copy")) {
             const next = await fmPrompt("Copy", "Destination name", name + "-copy");
-            if (!next) return;
-            try { await api.post(`/sites/${id}/files/copy`, { src: relPath, dst: join(_cwd, next) }); loadFilesPanel(id); }
+            if (!next || !root.isConnected) return;
+            try { await api.post(`/sites/${id}/files/copy`, { src: relPath, dst: join(directory, next) }); loadFilesPanel(root, id); }
             catch (err) { toast.error(err.message); }
             return;
         }
 
         if (e.target.closest(".fm-delete")) {
             const ok = await confirm("Delete", `Delete "${name}"? This cannot be undone.`);
-            if (!ok) return;
-            try { await api.delete(`/sites/${id}/files?path=${encodeURIComponent(relPath)}`); loadFilesPanel(id); }
+            if (!ok || !root.isConnected) return;
+            try { await api.delete(`/sites/${id}/files?path=${encodeURIComponent(relPath)}`); loadFilesPanel(root, id); }
             catch (err) { toast.error(err.message); }
             return;
         }
@@ -342,7 +350,7 @@ function modeFor(name) {
 }
 
 // openEditor reads a text file and opens it in a CodeMirror editor modal
-async function openEditor(id, relPath, name) {
+async function openEditor(root, id, relPath, name) {
 
     // pull the file first so size/binary/type errors surface before the modal opens
     let file;
@@ -362,6 +370,8 @@ async function openEditor(id, relPath, name) {
         toast.error("Editor failed to load: " + err.message);
         return;
     }
+
+    if (!root.isConnected || !file) return;
 
     // build the editor modal shell
     const mid = "fm-editor-modal";
@@ -433,7 +443,7 @@ async function openEditor(id, relPath, name) {
             await api.put(`/sites/${id}/files/content`, { path: relPath, content: cm.getValue() });
             markDirty(false);
             toast.success("Saved");
-            loadFilesPanel(id);
+            loadFilesPanel(root, id);
         } catch (err) {
             toast.error(err.message);
         } finally {

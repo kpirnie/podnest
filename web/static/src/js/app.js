@@ -34,7 +34,7 @@ router.register("nodes", viewNodes);
 router.register("settings", viewSettings);
 router.register("security", (root, params) => viewSecurity(root, params));
 router.register("waf", (root, params) => viewWAF(root, params));
-router.register("admin-logs", (root) => viewAdminLogs(root));
+router.register("admin-logs", viewAdminLogs);
 router.register("audit-log", viewAuditLog);
 
 /* -- protect native caret keys in form fields ------------------------------ */
@@ -226,9 +226,9 @@ if (window.KP?.user?.role === 99) {
 }
 
 /* -- hash routing ---------------------------------------------------------- */
-// guard against re-entry when router.go() itself changed the hash
-window.addEventListener("hashchange", () => {
-    if (router._ownHashChange) return;
+// Ignore queued events that no longer describe the current location.
+window.addEventListener("hashchange", (event) => {
+    if (event.newURL !== window.location.href) return;
     const { view, params } = parseHash();
     router.go(view, params);
 });

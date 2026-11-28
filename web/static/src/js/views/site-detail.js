@@ -26,12 +26,6 @@ import { loadWAFTab, wireWAFTab } from './site-waf.js';
 import { renderWPCLITab, wireWPCLITab } from './site-wpcli.js';
 import { loadWPUpdatesTab, renderWPUpdatesTab, wireWPUpdatesTab } from './site-wpupdates.js';
 
-// aborts accumulated root-level listeners when a new RP site detail view is wired
-let _rpWireAbort = null;
-
-// holds the active health badge WebSocket; closed on next navigation
-let _healthWS = null;
-
 // initPillTabs wires the 4-pill nav to the uk-switcher and manages the manage dropdown.
 // tab, when it names a pill inside a sub-panel (security, WAF), lands the view on
 // that panel with the pill active.
@@ -163,7 +157,7 @@ async function loadRoutesTab(id) {
 }
 
 // wireRoutesTab binds add-row, remove-row, and save actions for the routes editor
-function wireRoutesTab(root, id) {
+function wireRoutesTab(root, id, signal) {
     root.addEventListener("click", async (e) => {
         if (e.target.closest("#rp-add-row")) {
             document.getElementById("rp-routes-list")
@@ -197,7 +191,7 @@ function wireRoutesTab(root, id) {
             btn.disabled = false;
             btn.innerHTML = orig;
         }
-    }, { signal: _rpWireAbort.signal });
+    }, { signal });
 }
 
 // containerIcon maps a container role suffix to a UIkit icon name
@@ -256,21 +250,19 @@ function renderHealthBadges(containers) {
 }
 
 // wireHealthBadges opens the health WebSocket for the site and drives the badge row.
-// Closes any previous connection first.
-function wireHealthBadges(root, id) {
-    if (_healthWS) { _healthWS.close(); _healthWS = null; }
-
-    const container = document.getElementById("sd-health-badges");
+function wireHealthBadges(root, id, signal) {
+    const container = root.querySelector("#sd-health-badges");
     if (!container) return;
 
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    _healthWS = new WebSocket(`${proto}://${location.host}/api/sites/${id}/health/stream`);
+    const socket = new WebSocket(`${proto}://${location.host}/api/sites/${id}/health/stream`);
 
     // last pushed states — the server only pushes on change, so a restart that
     // ends where it started never sends a frame to clear the restarting color
     let last = [];
 
     const paint = () => {
+        if (signal.aborted) return;
         container.innerHTML = renderHealthBadges(last);
         // wire click-to-restart on freshly rendered badges
         container.querySelectorAll(".kp-health-badge").forEach(badge => {
@@ -292,15 +284,16 @@ function wireHealthBadges(root, id) {
         });
     };
 
-    _healthWS.onmessage = (e) => {
+    socket.onmessage = (e) => {
         try {
             last = JSON.parse(e.data);
             paint();
         } catch (_) { /* ignore malformed frames */ }
     };
 
-    _healthWS.onerror = () => { };
-    _healthWS.onclose = () => { _healthWS = null; };
+    signal.addEventListener("abort", () => {
+        if (socket.readyState < WebSocket.CLOSING) socket.close();
+    }, { once: true });
 }
 
 export async function viewSiteDetail(root, { id, tab }, signal) {
@@ -310,6 +303,8 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
         api.get("/sites"),
         api.get(`/sites/${id}/configs`),
     ]);
+    if (signal.aborted) return;
+
     const allSites = Array.isArray(rawSites) ? rawSites : [];
     // a site can push onto its parent and onto any of its own clones
     const pushTargets = allSites.filter(s => s.ID === site.ParentID || s.ParentID === site.ID);
@@ -319,12 +314,6 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
     const showCrons = [1, 2, 4, 5, 7].includes(site.SiteType);
     const hasDB = [1, 2, 4, 5, 7].includes(site.SiteType);
     const isAdmin = window.KP?.user?.role === 99;
-
-    // reset the shared listener abort before the waf/routes wiring attaches
-    if (_rpWireAbort) _rpWireAbort.abort();
-    _rpWireAbort = new AbortController();
-
-    if (signal?.aborted) return;
 
     root.innerHTML = `
         <div class="kp-view-header">
@@ -466,7 +455,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
             await api.post(`/sites/${id}/rename`, { name }, 1800000);
             hideProgressModal();
             toast.success(`Site renamed to '${name}'`);
-            router.go("site-detail", { id });
+            if (!signal.aborted) router.go("site-detail", { id });
         } catch (e) {
             hideProgressModal();
             toast.error(e.message);
@@ -482,20 +471,20 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
     wireSecurityPanel(root);
     initSecurityPills(root, tab);
     loadSecurityPanel(root);
-    wireLogsTab(root, id);
-    wireWAFTab(root, id, _rpWireAbort.signal);
-    loadWAFTab(id, tab);
+    wireLogsTab(root, id, signal);
+    wireWAFTab(root, id, signal);
+    loadWAFTab(id, tab, signal);
 
     // reverse proxy sites only need route management — skip all pod wiring,
     // but stats (from the per-site access.log) and basic auth still apply
     if (isRP) {
-        wireRoutesTab(root, id);
-        wireConfigTabs(root, id, _rpWireAbort.signal);
+        wireRoutesTab(root, id, signal);
+        wireConfigTabs(root, id, signal);
         loadRoutesTab(id); // populate existing routes on load
-        wireStatsTab(root, id, site.SiteType);
-        loadStatsTab(id, site.SiteType);
+        wireStatsTab(root, id, site.SiteType, signal);
+        loadStatsTab(root, id, site.SiteType, signal);
         wireBasicAuthTab(root, id);
-        loadBasicAuthTab(id);
+        loadBasicAuthTab(root, id);
         initPillTabs(root, id, tab); // wire pill nav for RP sites
         // resolve the Managers dropdown index to its panel's position, then wire it
         if (isAdmin) {
@@ -515,7 +504,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
             await api.post(`/sites/${id}/recreate`, { prune: true });
             hideProgressModal();
             toast.success("Pod recreated");
-            router.go("site-detail", { id });
+            if (!signal.aborted) router.go("site-detail", { id });
         } catch (e) {
             hideProgressModal();
             toast.error(e.message);
@@ -530,7 +519,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
             await api.post(`/sites/${id}/clone`, clone, 600000);
             hideProgressModal();
             toast.success(`Site cloned as '${clone.name}'`);
-            router.go("sites");
+            if (!signal.aborted) router.go("sites");
         } catch (e) {
             hideProgressModal();
             toast.error(e.message);
@@ -538,7 +527,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
     });
 
     // wire up everything
-    wireConfigTabs(root, id, _rpWireAbort.signal);
+    wireConfigTabs(root, id, signal);
     wireDomainActions(root, id);
     if (site.SiteType === 1) wireWPCLITab(root, id);
     wireOverviewTab(root, id, site, pushTargets);
@@ -553,7 +542,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
     const _fmLink = root.querySelector('a[data-switcher="files"]');
     if (_fmSwitcher && _fmLink) _fmLink.dataset.switcher = String(_fmSwitcher.children.length - 1);
     wireFilesTab(root, id);
-    loadFilesPanel(id);
+    loadFilesPanel(root, id);
 
     if (showSMTP) {
         const smtpLink = root.querySelector("#sd-smtp-tab");
@@ -589,11 +578,11 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
         loadManagersTab(root, id);
     }
     
-    wireHealthBadges(root, id);
-    wireStatsTab(root, id, site.SiteType);
-    loadStatsTab(id, site.SiteType);
+    wireHealthBadges(root, id, signal);
+    wireStatsTab(root, id, site.SiteType, signal);
+    loadStatsTab(root, id, site.SiteType, signal);
     initPillTabs(root, id, tab);
     wireBasicAuthTab(root, id);
-    loadBasicAuthTab(id);
+    loadBasicAuthTab(root, id);
     loadAllDomainSSL(domains ?? []);
 }

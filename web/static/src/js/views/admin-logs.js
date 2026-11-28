@@ -4,7 +4,6 @@
 
 "use strict";
 
-import { router } from '../router.js';
 
 const MAX_LOG_LINES = 2000;
 
@@ -59,8 +58,8 @@ function renderAdminLogs() {
 
 // -- wire --------------------------------------------------------------------
 
-function wireAdminLogs(root) {
-    let ws = null, connected = false;
+function wireAdminLogs(root, signal) {
+    let ws = null;
 
     const output     = root.querySelector('#admin-log-output');
     const connectBtn = root.querySelector('#admin-log-connect');
@@ -91,8 +90,9 @@ function wireAdminLogs(root) {
     }
 
     function disconnect() {
-        if (ws) { ws.close(); ws = null; }
-        connected = false;
+        const socket = ws;
+        ws = null;
+        if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
         connectBtn.disabled = false;
         disconnBtn.disabled = true;
         if (logStatus) logStatus.textContent = 'Disconnected';
@@ -107,22 +107,17 @@ function wireAdminLogs(root) {
             ? `${proto}://${location.host}/api/logs/waf?tail=${tail}`
             : `${proto}://${location.host}/api/logs/proxy?tail=${tail}`;
 
-        ws = new WebSocket(wsUrl);
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
 
-        ws.onopen = () => {
-            connected = true;
+        socket.onopen = () => {
+            if (ws !== socket) return;
             connectBtn.disabled = true;
             disconnBtn.disabled = false;
             if (logStatus) logStatus.textContent = `Connected — ${source === 'waf' ? 'WAF Log' : 'Proxy Access Log'}`;
         };
-        ws.onmessage = (e) => appendLog(e.data);
-        ws.onerror   = () => { if (connected) return; };
-        ws.onclose   = () => {
-            connected = false;
-            connectBtn.disabled = false;
-            disconnBtn.disabled = true;
-            if (logStatus) logStatus.textContent = 'Disconnected';
-        };
+        socket.onmessage = (e) => { if (ws === socket) appendLog(e.data); };
+        socket.onclose = () => { if (ws === socket) disconnect(); };
     });
 
     disconnBtn.addEventListener('click', disconnect);
@@ -134,16 +129,12 @@ function wireAdminLogs(root) {
     });
 
     // clean close when navigating away
-    const origGo = router.go.bind(router);
-    router.go = function (view, params = {}) {
-        if (ws) disconnect();
-        return origGo(view, params);
-    };
+    signal.addEventListener('abort', disconnect, { once: true });
 }
 
 // -- entry -------------------------------------------------------------------
 
-export function viewAdminLogs(root) {
+export function viewAdminLogs(root, params, signal) {
     root.innerHTML = renderAdminLogs();
-    wireAdminLogs(root);
+    wireAdminLogs(root, signal);
 }

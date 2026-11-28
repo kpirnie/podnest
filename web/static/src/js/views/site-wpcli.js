@@ -4,7 +4,6 @@
 
 "use strict";
 
-import { router } from '../router.js';
 
 // quick command definitions — label shown on button, command sent to server
 const quickCommands = [
@@ -82,6 +81,7 @@ export function wireWPCLITab(root, siteId) {
 
     // append a line to the output area with optional css class for colouring
     function appendLine(text, cls = "") {
+        if (!output.isConnected) return;
         text.split("\n").forEach((line) => {
             if (!line) return;
             const div = document.createElement("div");
@@ -155,6 +155,7 @@ export function wireWPCLITab(root, siteId) {
         };
 
         ws.onclose = () => {
+            if (!input.isConnected) return;
             input.disabled  = false;
             runBtn.disabled = false;
             if (status) status.textContent = "Ready";
@@ -221,12 +222,6 @@ export function wireWPCLITab(root, siteId) {
     clearBtn.addEventListener("click", () => {
         output.innerHTML = "";
     });
-
-    // clean up WebSocket if the user navigates away mid-command
-    const origGo = router.go.bind(router);
-    router.go = function (view, params = {}) {
-        return origGo(view, params);
-    };
 
     // focus the input when the tab becomes active
     input.focus();

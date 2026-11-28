@@ -431,17 +431,22 @@ export async function viewDashboard(root, params, signal) {
 
     // scope toggle — re-pulls traffic for the chosen scope and redraws the
     // stat cards and chart; Top Sites is left on its initial site-only data
-    document.getElementById("dash-traffic-scope")?.addEventListener("click", async (e) => {
+    let scopeRequest = 0;
+    root.querySelector("#dash-traffic-scope")?.addEventListener("click", async (e) => {
         const btn = e.target.closest('[data-action="dash-scope"]');
         if (!btn || btn.classList.contains("kp-btn-primary")) return;
 
         const scope = btn.dataset.scope;
+        const request = ++scopeRequest;
         let data;
         try {
             data = await api.get(`/stats/traffic?scope=${scope}`);
-        } catch (err) { toast.error(err.message); return; }
+        } catch (err) {
+            if (!signal.aborted && request === scopeRequest) toast.error(err.message);
+            return;
+        }
 
-        if (signal.aborted) return;
+        if (signal.aborted || request !== scopeRequest || !data) return;
         btn.parentElement.querySelectorAll('[data-action="dash-scope"]').forEach((b) => {
             b.classList.toggle("kp-btn-primary", b === btn);
             b.classList.toggle("kp-btn-ghost", b !== btn);

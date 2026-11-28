@@ -106,31 +106,33 @@ export function initWAFPills(root, tab, siteId = null) {
 }
 
 // loadWAFTab fetches the current WAF override for the site and populates the form
-export async function loadWAFTab(id, tab) {
+export async function loadWAFTab(id, tab, signal) {
     const panel = document.getElementById("waf-tab-panel");
-    if (!panel) return;
+    if (!panel || signal.aborted) return;
     panel.innerHTML = renderWAFOverride(id);
     initWAFPills(panel, tab, id);
     initAutoBanPanel(panel, id);
     
-    const exportBtn = document.getElementById("waf-export-btn");
+    const exportBtn = panel.querySelector("#waf-export-btn");
     if (exportBtn) exportBtn.href = `/api/sites/${id}/waf/export`;
 
     try {
         const data = await api.get(`/sites/${id}/waf`);
-        const sel  = document.getElementById("waf-override");
-        const exc  = document.getElementById("waf-site-exclusions");
+        if (signal.aborted || !data) return;
+        const sel  = panel.querySelector("#waf-override");
+        const exc  = panel.querySelector("#waf-site-exclusions");
         if (sel) sel.value = String(data.Override ?? 0);
         if (exc) exc.value = data.Exclusions ?? '';
 
         // populate plugin checkboxes
-        const pluginsList = document.getElementById("waf-plugins-list");
+        const pluginsList = panel.querySelector("#waf-plugins-list");
         if (pluginsList) {
             const [available, selected] = await Promise.all([
                 api.get(`/sites/${id}/waf/available-plugins`),
                 api.get(`/settings/waf/plugins`),
                 api.get(`/sites/${id}/waf/plugins`),
             ]);
+            if (signal.aborted || !pluginsList.isConnected) return;
             const enabledSet = new Set(selected ?? []);
             if (!available || available.length === 0) {
                 pluginsList.innerHTML = `<span class="kp-muted uk-text-small">No plugins found in local CRS install.</span>`;
@@ -158,7 +160,7 @@ export async function loadWAFTab(id, tab) {
             }
         }
     } catch (e) {
-        toast.error("Failed to load WAF settings: " + e.message);
+        if (!signal.aborted) toast.error("Failed to load WAF settings: " + e.message);
     }
 }
 
@@ -179,14 +181,13 @@ export function wireWAFTab(root, id, signal) {
             exclusions: fd.get("exclusions").trim(),
         };
 
+        // Capture the submitted site's selection before the first request.
+        const sel = e.target.querySelector(".waf-plugin-select");
+        const plugins = sel
+            ? [...sel.selectedOptions].map(o => o.value)
+            : [...e.target.querySelectorAll(".waf-plugin-pill.active")].map(p => p.dataset.plugin);
         try {
             await api.put(`/sites/${id}/waf`, body);
-
-            // save plugin selection — pills on desktop, multiselect on mobile
-            const sel = document.querySelector(".waf-plugin-select");
-            const plugins = sel
-                ? [...sel.selectedOptions].map(o => o.value)
-                : [...document.querySelectorAll(".waf-plugin-pill.active")].map(p => p.dataset.plugin);
             await api.put(`/sites/${id}/waf/plugins`, plugins);
 
             toast.success("WAF override saved — engine recompiling in background");
@@ -209,7 +210,7 @@ export function wireWAFTab(root, id, signal) {
             const res  = await fetch(`/api/sites/${id}/waf/import`, { method: "POST", headers: { "X-CSRF-Token": window.KP?.csrf ?? "" }, body: fd });
             const data = res.status === 204 ? null : await res.json().catch(() => null);
             if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
-            await loadWAFTab(id);
+            await loadWAFTab(id, undefined, signal);
             toast.success("WAF settings imported");
         } catch (err) {
             toast.error(err.message);

@@ -4,7 +4,6 @@
 
 "use strict";
 
-import { router } from '../router.js';
 
 const MAX_LOG_LINES = 2000;
 
@@ -65,8 +64,8 @@ export function renderLogsTab(siteId, siteType) {
         </div>`;
 }
 
-export function wireLogsTab(root, siteId) {
-    let ws = null, connected = false;
+export function wireLogsTab(root, siteId, signal) {
+    let ws = null;
 
     const output = root.querySelector("#log-output");
     const connectBtn = root.querySelector("#log-connect");
@@ -97,8 +96,9 @@ export function wireLogsTab(root, siteId) {
     }
 
     function disconnect() {
-        if (ws) { ws.close(); ws = null; }
-        connected = false;
+        const socket = ws;
+        ws = null;
+        if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
         connectBtn.disabled = false;
         disconnBtn.disabled = true;
         if (logStatus) logStatus.textContent = "Disconnected";
@@ -117,22 +117,17 @@ export function wireLogsTab(root, siteId) {
                 : container === "access"
                     ? `${proto}://${location.host}/api/sites/${siteId}/logs/proxy?tail=${tail}`
                     : `${proto}://${location.host}/api/sites/${siteId}/logs?container=${container}&tail=${tail}`;
-        ws = new WebSocket(wsUrl);
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
 
-        ws.onopen = () => {
-            connected = true;
+        socket.onopen = () => {
+            if (ws !== socket) return;
             connectBtn.disabled = true;
             disconnBtn.disabled = false;
             if (logStatus) logStatus.textContent = `Connected — ${container}`;
         };
-        ws.onmessage = (e) => appendLog(e.data);
-        ws.onerror = () => { if (connected) return; };
-        ws.onclose = () => {
-            connected = false;
-            connectBtn.disabled = false;
-            disconnBtn.disabled = true;
-            if (logStatus) logStatus.textContent = "Disconnected";
-        };
+        socket.onmessage = (e) => { if (ws === socket) appendLog(e.data); };
+        socket.onclose = () => { if (ws === socket) disconnect(); };
     });
 
     disconnBtn.addEventListener("click", disconnect);
@@ -143,9 +138,5 @@ export function wireLogsTab(root, siteId) {
     });
 
     /* clean close when navigating away */
-    const origGo = router.go.bind(router);
-    router.go = function (view, params = {}) {
-        if (ws) disconnect();
-        return origGo(view, params);
-    };
+    signal.addEventListener('abort', disconnect, { once: true });
 }

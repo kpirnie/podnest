@@ -8,19 +8,16 @@ import { errorState, spinner } from './helpers.js';
 
 export const router = {
     routes: {},
-    // prevents the hashchange we fire ourselves from re-invoking the view
-    _ownHashChange: false,
     register(name, render, teardown) { this.routes[name] = { render, teardown }; },
     async go(view, params = {}) {
         const hash = Object.keys(params).length
             ? view + "/" + Object.values(params).join("/")
             : view;
 
-        // mark before setting hash so the resulting hashchange event is ignored;
-        // setTimeout(0) fires as the next macrotask — after hashchange — to reset the flag
-        this._ownHashChange = true;
-        window.location.hash = hash;
-        setTimeout(() => { this._ownHashChange = false; }, 0);
+        if (window.location.hash !== "#" + hash) {
+            // Updating history directly avoids a second render from hashchange.
+            window.history.pushState(null, "", "#" + hash);
+        }
 
         document.querySelectorAll(".kp-nav-link").forEach((el) => {
             el.classList.toggle("kp-active", el.dataset.view === view);
@@ -44,16 +41,19 @@ export const router = {
         const navigation = new AbortController();
         this._navigation = navigation;
         this._teardown = route.teardown;
-        const el = document.getElementById("kp-view");
+        const previous = document.getElementById("kp-view");
 
         // destroy traffic charts before replacing the view
         if (window.Chart) {
-            el.querySelectorAll('canvas[id^="site-traffic-"]').forEach(canvas => {
+            previous.querySelectorAll('canvas[id^="site-traffic-"]').forEach(canvas => {
                 window.Chart.getChart(canvas)?.destroy();
             });
         }
 
+        // Delegated listeners belong to this render's root and leave with it.
+        const el = previous.cloneNode(false);
         el.innerHTML = spinner();
+        previous.replaceWith(el);
         try {
             await route.render(el, params, navigation.signal);
         } catch (e) {

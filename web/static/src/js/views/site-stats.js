@@ -158,29 +158,33 @@ export function renderStatsTab(siteId, siteType) {
 // -- load --------------------------------------------------------------------
 
 // loadStatsTraffic fetches traffic stats and populates the traffic section
-async function loadStatsTraffic(siteId) {
+async function loadStatsTraffic(root, siteId, signal) {
     await loadChartJS();
+    if (signal.aborted) return;
 
     let data;
     try {
         data = await api.get(`/sites/${siteId}/stats/traffic`);
     } catch (err) {
-        document.getElementById('stats-ip-rows').innerHTML =
+        if (signal.aborted) return;
+        root.querySelector('#stats-ip-rows').innerHTML =
             `<tr><td colspan="2" class="kp-muted uk-text-small">Failed to load: ${escapeHtml(err.message)}</td></tr>`;
         return;
     }
 
+    if (signal.aborted || !data) return;
+
     // status code counters
-    document.getElementById('stats-2xx').textContent = (data.status_codes['2xx'] ?? 0).toLocaleString();
-    document.getElementById('stats-3xx').textContent = (data.status_codes['3xx'] ?? 0).toLocaleString();
-    document.getElementById('stats-4xx').textContent = (data.status_codes['4xx'] ?? 0).toLocaleString();
-    document.getElementById('stats-5xx').textContent = (data.status_codes['5xx'] ?? 0).toLocaleString();
+    root.querySelector('#stats-2xx').textContent = (data.status_codes['2xx'] ?? 0).toLocaleString();
+    root.querySelector('#stats-3xx').textContent = (data.status_codes['3xx'] ?? 0).toLocaleString();
+    root.querySelector('#stats-4xx').textContent = (data.status_codes['4xx'] ?? 0).toLocaleString();
+    root.querySelector('#stats-5xx').textContent = (data.status_codes['5xx'] ?? 0).toLocaleString();
 
     // bandwidth
-    document.getElementById('stats-bandwidth').textContent = fmtBytes(data.total_bandwidth ?? 0);
+    root.querySelector('#stats-bandwidth').textContent = fmtBytes(data.total_bandwidth ?? 0);
 
     // hits per hour chart
-    const canvas = document.getElementById('stats-chart');
+    const canvas = root.querySelector('#stats-chart');
     if (canvas && window.Chart) {
         const labels = (data.hits_per_hour ?? []).map((b) => {
             const d = new Date(b.hour);
@@ -243,7 +247,7 @@ async function loadStatsTraffic(siteId) {
 
                     // get raw RFC3339 hour from stored hits_per_hour
                     const barIndex = elements[0].index;
-                    const panel = document.getElementById('stats-panel');
+                    const panel = root.querySelector('#stats-panel');
                     if (!panel || !panel._hitsPerHour) return;
                     const rawHour = panel._hitsPerHour[barIndex]?.hour;
                     if (!rawHour) return;
@@ -295,12 +299,12 @@ async function loadStatsTraffic(siteId) {
         });
 
         // store raw hour data on the panel for drilldown click handler
-        const panel = document.getElementById('stats-panel');
+        const panel = root.querySelector('#stats-panel');
         if (panel) panel._hitsPerHour = data.hits_per_hour ?? [];
     }
 
     // top IPs
-    const ipRows = document.getElementById('stats-ip-rows');
+    const ipRows = root.querySelector('#stats-ip-rows');
     if (ipRows) {
         ipRows.innerHTML = (data.top_ips ?? []).length === 0
             ? `<tr><td colspan="2" class="kp-muted uk-text-small">No data</td></tr>`
@@ -312,7 +316,7 @@ async function loadStatsTraffic(siteId) {
     }
 
     // top UAs
-    const uaRows = document.getElementById('stats-ua-rows');
+    const uaRows = root.querySelector('#stats-ua-rows');
     if (uaRows) {
         uaRows.innerHTML = (data.top_uas ?? []).length === 0
             ? `<tr><td colspan="2" class="kp-muted uk-text-small">No data</td></tr>`
@@ -325,14 +329,15 @@ async function loadStatsTraffic(siteId) {
 }
 
 // loadStatsDisk fetches and renders disk usage for html/ and db/
-async function loadStatsDisk(siteId) {
-    const wrap = document.getElementById('stats-disk-wrap');
+async function loadStatsDisk(root, siteId) {
+    const wrap = root.querySelector('#stats-disk-wrap');
     if (!wrap) return;
 
     wrap.innerHTML = `<div uk-spinner="ratio:0.8" style="color:var(--kp-blue)"></div>`;
 
     try {
         const data = await api.get(`/sites/${siteId}/stats/disk`);
+        if (!wrap.isConnected || !data) return;
         wrap.innerHTML = `
             <div class="uk-grid-small uk-child-width-1-2" uk-grid>
                 <div>
@@ -546,7 +551,7 @@ export async function openDrilldown(endpoint, hour, statusClass, showSite = fals
 // -- wire --------------------------------------------------------------------
 
 // wireStatsTab attaches all event listeners and starts the WS pod stream
-export function wireStatsTab(root, siteId, siteType) {
+export function wireStatsTab(root, siteId, siteType, signal) {
     const isRP = siteType === 6;
     let podWS = null;
 
@@ -569,6 +574,7 @@ export function wireStatsTab(root, siteId, siteType) {
         };
 
         podWS.onmessage = (e) => {
+            if (signal.aborted) return;
             try {
                 const data = JSON.parse(e.data);
                 tableWrap.innerHTML = renderPodTable(data.containers ?? []);
@@ -606,7 +612,7 @@ export function wireStatsTab(root, siteId, siteType) {
     }
 
     function stopPodStream() {
-        if (podWS && podWS.readyState === WebSocket.OPEN) {
+        if (podWS && podWS.readyState < WebSocket.CLOSING) {
             podWS.close();
         }
         podWS = null;
@@ -614,28 +620,25 @@ export function wireStatsTab(root, siteId, siteType) {
 
     // disk refresh button
     root.querySelector('#stats-disk-refresh')?.addEventListener('click', () => {
-        loadStatsDisk(siteId);
+        loadStatsDisk(root, siteId);
     });
 
     startPodStream();
 
-    // stop the WS stream when navigating away
-    const observer = new MutationObserver(() => {
-        if (!document.getElementById('stats-panel')) {
-            stopPodStream();
-            observer.disconnect();
-        }
-    });
-    observer.observe(document.getElementById('main') ?? document.body, { childList: true, subtree: false });
+    signal.addEventListener('abort', () => {
+        stopPodStream();
+        _siteChart?.destroy();
+        _siteChart = null;
+    }, { once: true });
 }
 
 // loadStatsTab fetches all initial data for the stats tab
-export async function loadStatsTab(siteId, siteType) {
+export async function loadStatsTab(root, siteId, siteType, signal) {
     const isRP = siteType === 6;
 
-    await loadStatsTraffic(siteId);
+    await loadStatsTraffic(root, siteId, signal);
 
-    if (!isRP) {
-        await loadStatsDisk(siteId);
+    if (!signal.aborted && !isRP) {
+        await loadStatsDisk(root, siteId);
     }
 }

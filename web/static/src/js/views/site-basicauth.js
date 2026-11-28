@@ -59,9 +59,9 @@ export function renderBasicAuthTab() {
 }
 
 // loadBasicAuthTab fetches the current config and credential list and populates the panel
-export async function loadBasicAuthTab(id) {
-    const panel = document.getElementById('basicauth-panel');
-    if (!panel) return;
+export async function loadBasicAuthTab(root, id) {
+    const panel = root.querySelector('#basicauth-panel');
+    if (!panel?.isConnected) return;
 
     try {
         const [cfg, users] = await Promise.all([
@@ -69,6 +69,7 @@ export async function loadBasicAuthTab(id) {
             api.get(`/sites/${id}/basicauth/users`),
         ]);
 
+        if (!panel.isConnected || !cfg) return;
         const enabled = panel.querySelector('#ba-enabled');
         const realm   = panel.querySelector('#ba-realm');
         if (enabled) enabled.checked = !!cfg.Enabled;
@@ -76,7 +77,7 @@ export async function loadBasicAuthTab(id) {
 
         renderUserList(panel, users ?? []);
     } catch (e) {
-        toast.error('Failed to load basic auth settings: ' + e.message);
+        if (panel.isConnected) toast.error('Failed to load basic auth settings: ' + e.message);
     }
 }
 
@@ -141,7 +142,7 @@ export function wireBasicAuthTab(root, id) {
             toast.success(`Credential saved for ${username}`);
             root.querySelector('#ba-new-username').value = '';
             root.querySelector('#ba-new-password').value = '';
-            await loadBasicAuthTab(id);
+            await loadBasicAuthTab(root, id);
         } catch (err) {
             toast.error(err.message);
         } finally {
@@ -159,7 +160,7 @@ export function wireBasicAuthTab(root, id) {
         try {
             await api.delete(`/sites/${id}/basicauth/users/${uid}`);
             toast.success('Credential removed');
-            await loadBasicAuthTab(id);
+            await loadBasicAuthTab(root, id);
         } catch (err) {
             toast.error(err.message);
         }
