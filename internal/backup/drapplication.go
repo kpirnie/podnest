@@ -30,7 +30,7 @@ import (
 
 // SnapshotDisasterRecovery captures an application checkpoint and verified
 // snapshots for every hosted site as one recovery point.
-func (m *Manager) SnapshotDisasterRecovery(ctx context.Context, report func(DRSiteBackupStatus)) (string, error) {
+func (m *Manager) SnapshotDisasterRecovery(ctx context.Context, report func(DRSiteBackupStatus)) (snapshotID string, err error) {
 	if err := db.ValidateNodeKey(); err != nil {
 		return "", err
 	}
@@ -63,6 +63,12 @@ func (m *Manager) SnapshotDisasterRecovery(ctx context.Context, report func(DRSi
 		return "", err
 	}
 	defer lock.Close()
+
+	release, err := acquireDRWriter(ctx, s3, id)
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, release()) }()
 
 	dir, err := os.MkdirTemp(work, "stage-")
 	if err != nil {
@@ -134,7 +140,7 @@ func (m *Manager) SnapshotDisasterRecovery(ctx context.Context, report func(DRSi
 	if err := publishDRApplication(ctx, s3, point); err != nil {
 		return "", err
 	}
-	retentionErr := errors.Join(pruneDRApplication(ctx, repo, env, summary.ID), pruneDRSites(ctx, s3, id, password, sites))
+	retentionErr := errors.Join(pruneDRApplication(ctx, s3, id, repo, env, summary.ID), pruneDRSites(ctx, s3, id, password, sites))
 	if retentionErr != nil {
 		return summary.ID, fmt.Errorf("verified snapshot %s published; disaster recovery retention failed: %w", summary.ID, retentionErr)
 	}
@@ -191,7 +197,7 @@ func publishDRApplication(ctx context.Context, s3 *s3Config, point drApplication
 	}
 }
 
-func pruneDRApplication(ctx context.Context, repo string, env []string, keep string) error {
+func pruneDRApplication(ctx context.Context, s3 *s3Config, nodeID, repo string, env []string, keep string) error {
 	list := exec.CommandContext(ctx, resticBin, "-r", repo, "snapshots", "--json", "--tag", "podnest-dr-application")
 	list.Env = env
 	raw, err := list.Output()
@@ -219,12 +225,8 @@ func pruneDRApplication(ctx context.Context, repo string, env []string, keep str
 	if !verifiedListed {
 		return errors.New("the latest verified application snapshot is missing")
 	}
-	if len(obsolete) == 0 {
-		return nil
-	}
-	forget := exec.CommandContext(ctx, resticBin, append([]string{"-r", repo, "forget", "--prune"}, obsolete...)...)
-	forget.Env = env
-	return forget.Run()
+	marker := drPrefix + nodeID + "/maintenance/prune/server"
+	return finishDRPrune(ctx, s3, marker, repo, env, obsolete)
 }
 
 func withoutInstanceKey(env []string) []string {

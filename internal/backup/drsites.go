@@ -205,14 +205,15 @@ func pruneDRSites(ctx context.Context, s3 *s3Config, nodeID, password string, po
 		}
 		point := keep[id]
 		repo, env := drSiteRepo(s3, nodeID, password, id)
-		if err := pruneDRSite(ctx, repo, env, point); err != nil {
+		marker := drPrefix + nodeID + "/maintenance/prune/sites/" + prefix
+		if err := pruneDRSite(ctx, s3, marker, repo, env, point); err != nil {
 			failures = errors.Join(failures, fmt.Errorf("retain recovery snapshots for site %d: %w", id, err))
 		}
 	}
 	return failures
 }
 
-func pruneDRSite(ctx context.Context, repo string, env []string, point drSitePoint) error {
+func pruneDRSite(ctx context.Context, s3 *s3Config, marker, repo string, env []string, point drSitePoint) error {
 	list := exec.CommandContext(ctx, resticBin, "-r", repo, "snapshots", "--json")
 	list.Env = env
 	raw, err := list.Output()
@@ -243,12 +244,7 @@ func pruneDRSite(ctx context.Context, repo string, env []string, point drSitePoi
 	if !filesFound || !dbFound {
 		return errors.New("a published site snapshot is missing")
 	}
-	if len(obsolete) == 0 {
-		return nil
-	}
-	cmd := exec.CommandContext(ctx, resticBin, append([]string{"-r", repo, "forget", "--prune"}, obsolete...)...)
-	cmd.Env = env
-	return cmd.Run()
+	return finishDRPrune(ctx, s3, marker, repo, env, obsolete)
 }
 
 func (m *Manager) retainedDRSite(ctx context.Context, s3 *s3Config, nodeID, password string, site *models.Site, entry DRRestoreSite) (drSitePoint, error) {
