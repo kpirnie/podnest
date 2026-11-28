@@ -6,7 +6,6 @@ package fileops
 
 import (
 	"context"
-	"errors"
 	"io"
 )
 
@@ -14,39 +13,21 @@ import (
 // than the editor limit, so this is independent of maxEditSize.
 const maxUploadSize = 512 << 20 // 512 MiB
 
-// Upload streams an incoming file to the given site-relative destination path,
-// owned by the site UID. The content is piped to "cp /dev/stdin {path}" and
-// never buffered server-side, so memory use stays flat regardless of file size.
-// An existing destination is replaced in place (re-upload is an expected action);
-// the parent directory must already exist. Streams beyond maxUploadSize are
-// aborted mid-transfer.
+// Upload streams data to a confined regular file as the site UID.
 func (m *Manager) Upload(ctx context.Context, rel string, r io.Reader) error {
+	return m.writeStream(ctx, "upload", rel, &cappedReader{r: r, left: maxUploadSize})
+}
 
-	// make sure the SFTP container is up before exec'ing into it
-	if err := m.ensure(ctx); err != nil {
-		return err
-	}
-
-	// resolve and confine the destination, then verify no symlink escape
-	abs, err := m.confined(rel)
+func (m *Manager) writeStream(ctx context.Context, op, rel string, r io.Reader) error {
+	cmd, err := m.helperCommand(ctx, "write", rel)
 	if err != nil {
 		return err
 	}
-	if err := m.canonical(ctx, abs); err != nil {
-		return err
-	}
-
-	// stream the body through a size-capped reader straight to the file; the cap
-	// surfaces as a copy error that aborts the partially written upload
-	res, err := m.runStream(ctx, []string{"cp", "/dev/stdin", abs}, &cappedReader{r: r, left: maxUploadSize})
+	res, err := m.runStream(ctx, cmd, r)
 	if err != nil {
 		return err
 	}
-	if res.ExitCode != 0 {
-		return errExec("upload", res)
-	}
-
-	return nil
+	return helperError(op, res)
 }
 
 // cappedReader wraps a reader and returns ErrTooLarge once more than the allowed
@@ -74,6 +55,3 @@ func (c *cappedReader) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
-
-// ensure the errors import stays used even as rails evolve
-var _ = errors.New

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 
@@ -222,7 +223,7 @@ func writeFileErr(w http.ResponseWriter, op string, site *models.Site, err error
 		errors.Is(err, fileops.ErrSetuid),
 		errors.Is(err, fileops.ErrBelowFloor):
 		apiutil.Error(w, http.StatusBadRequest, err)
-	case strings.Contains(err.Error(), "No such file"):
+	case errors.Is(err, os.ErrNotExist), strings.Contains(err.Error(), "No such file"):
 		apiutil.Error(w, http.StatusNotFound, err)
 	default:
 		apiutil.Error(w, http.StatusInternalServerError, err)

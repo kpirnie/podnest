@@ -7,7 +7,6 @@ package fileops
 import (
 	"context"
 	"errors"
-	"podnest/internal/logger"
 	"strconv"
 )
 
@@ -40,33 +39,8 @@ func (m *Manager) Chmod(ctx context.Context, rel, mode string) error {
 	if err != nil {
 		return err
 	}
-
-	// make sure the SFTP container is up before exec'ing into it
-	if err := m.ensure(ctx); err != nil {
-		return err
-	}
-
-	// resolve and confine the target, then verify no symlink escape
-	abs, err := m.confined(rel)
-	if err != nil {
-		return err
-	}
-	if err := m.canonical(ctx, abs); err != nil {
-		return err
-	}
-
-	logger.Debug("fileops chmod: path=%q mode=%q user=%q", abs, norm, m.user())
-
-	// apply the permissions to the single target
-	res, err := m.run(ctx, []string{"chmod", norm, abs})
-	if err != nil {
-		return err
-	}
-	if res.ExitCode != 0 {
-		return errExec("chmod", res)
-	}
-
-	return nil
+	_, err = m.runHelperCommand(ctx, "chmod", rel, norm)
+	return err
 }
 
 // validateMode parses an octal permission string, enforces the safety rails, and
