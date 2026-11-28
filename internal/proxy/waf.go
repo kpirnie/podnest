@@ -5,7 +5,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -200,12 +199,57 @@ func (e *WAFEngine) reuse(s db.WAFSettings) *WAFEngine {
 	return &WAFEngine{waf: e.waf, mode: s.Mode, log: s.AuditLog, fp: e.fp}
 }
 
+// wafRequestBody replays the inspected prefix and releases its reservation
+// as soon as the prefix is consumed or discarded.
+type wafRequestBody struct {
+	original io.ReadCloser
+	mu       sync.Mutex
+	prefix   []byte
+	release  func()
+}
+
+// Read replays the buffered prefix before reading the original body.
+func (b *wafRequestBody) Read(dst []byte) (int, error) {
+	b.mu.Lock()
+	if len(b.prefix) > 0 {
+		n := copy(dst, b.prefix)
+		b.prefix = b.prefix[n:]
+		if len(b.prefix) == 0 {
+			b.releasePrefix()
+		}
+		b.mu.Unlock()
+		return n, nil
+	}
+	b.mu.Unlock()
+	return b.original.Read(dst)
+}
+
+// Close discards any buffered bytes and closes the original body.
+func (b *wafRequestBody) Close() error {
+	b.discardPrefix()
+	return b.original.Close()
+}
+
+func (b *wafRequestBody) discardPrefix() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.releasePrefix()
+}
+
+// releasePrefix requires the caller to hold mu.
+func (b *wafRequestBody) releasePrefix() {
+	b.prefix = nil
+	if b.release != nil {
+		b.release()
+		b.release = nil
+	}
+}
+
 // Inspect runs a Coraza transaction against the incoming request.
 // Returns true if the request should proceed to the upstream proxy, plus a
-// release func the caller must defer. The inspected body is handed to the
-// upstream and outlives this call, so the memory budget charge is only
-// returned once the caller is finished with the request.
-// On a block decision a 403 has already been written to w.
+// cleanup func the caller must defer. The reservation follows the buffered
+// prefix, and cleanup covers handlers that never consume or close it.
+// When Inspect refuses a request, it has already written the response.
 func (e *WAFEngine) Inspect(w http.ResponseWriter, r *http.Request, clientIP string, sink wafLogSink, siteID int64, siteName string) (bool, func()) {
 	var release func()
 	ok := e.inspect(w, r, clientIP, sink, siteID, siteName, &release)
@@ -261,10 +305,7 @@ func (e *WAFEngine) inspect(w http.ResponseWriter, r *http.Request, clientIP str
 			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 			return false
 		}
-		var once sync.Once
-		*release = func() {
-			once.Do(func() { wafBodyBudget.Release(weight) })
-		}
+		*release = func() { wafBodyBudget.Release(weight) }
 
 		// bound the prefix read so a stalled client cannot pin its budget charge;
 		// the deadline is lifted again so the upstream can stream any remainder
@@ -277,7 +318,12 @@ func (e *WAFEngine) inspect(w http.ResponseWriter, r *http.Request, clientIP str
 			http.Error(w, "Request Timeout", http.StatusRequestTimeout)
 			return false
 		}
-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf), r.Body))
+		body := &wafRequestBody{original: r.Body, prefix: buf, release: *release}
+		r.Body = body
+		*release = body.discardPrefix
+		if len(buf) == 0 {
+			body.discardPrefix()
+		}
 
 		if len(buf) > 0 {
 			if it, _, err := tx.WriteRequestBody(buf); err != nil {

@@ -80,6 +80,11 @@ func (sw *statusWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// Unwrap exposes the original writer to http.ResponseController.
+func (sw *statusWriter) Unwrap() http.ResponseWriter {
+	return sw.ResponseWriter
+}
+
 // Hijack delegates to the underlying ResponseWriter's Hijacker implementation,
 // allowing WebSocket upgrades to succeed through the proxy's status wrapper.
 func (sw *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -185,7 +190,7 @@ func New(cfg Config) *Proxy {
 				KeepAlive: 30 * time.Second, // keep-alive probe interval
 			}).DialContext,
 			TLSHandshakeTimeout:   10 * time.Second, // max time for TLS handshake to upstream
-			DisableCompression:    true, // preserve the client's Accept-Encoding
+			DisableCompression:    true,             // preserve the client's Accept-Encoding
 			ResponseHeaderTimeout: 60 * time.Second, // max time waiting for first response byte
 			MaxIdleConns:          500,
 			MaxIdleConnsPerHost:   100,
@@ -451,8 +456,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// the WAF's buffered body is forwarded upstream, so its memory budget is
-	// held for the life of the request and released here, not inside Inspect
+	// Clean up any WAF prefix the upstream does not consume or close.
 	wafRelease := func() {}
 	defer func() { wafRelease() }()
 
@@ -731,12 +735,18 @@ func (p *Proxy) enforceSiteSecurity(w http.ResponseWriter, r *http.Request, clie
 
 	// enforce WAF — admin domain traffic (siteID == 0) bypasses inspection
 	if wafEngine != nil {
-		ok, release := wafEngine.Inspect(w, r, clientIPStr, p.enqueueWAFLog, siteID, siteName)
+		inspection := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		ok, release := wafEngine.Inspect(inspection, r, clientIPStr, p.enqueueWAFLog, siteID, siteName)
 		*wafRelease = release
 		if !ok {
-			// WAF wrote the 403; record it in the access log for Fail2Ban
-			// the triggering rule ID is already recorded in waf.log by writeWAFLog
-			p.writeAccessLog(r, http.StatusForbidden, 0, start, time.Since(start), clientIPStr, siteID, siteName, "waf")
+			reason := "waf"
+			switch inspection.status {
+			case http.StatusRequestTimeout:
+				reason = "waf_body_read"
+			case http.StatusServiceUnavailable:
+				reason = "waf_capacity"
+			}
+			p.writeAccessLog(r, inspection.status, inspection.bytes, start, time.Since(start), clientIPStr, siteID, siteName, reason)
 			return true
 		}
 	}
