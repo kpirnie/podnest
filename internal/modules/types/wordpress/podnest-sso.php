@@ -88,12 +88,31 @@ add_action(
 			$fail();
 		}
 
-		// single use — the nonce is burned for longer than any token can live
-		$burn = sprintf( 'podnest_sso_%s', $claims['nonce'] );
-		if ( false !== get_transient( $burn ) ) {
+		// Respect tokens already consumed by the previous plugin version.
+		if ( false !== get_transient( 'podnest_sso_' . $claims['nonce'] ) ) {
 			$fail();
 		}
-		set_transient( $burn, 1, 5 * MINUTE_IN_SECONDS );
+
+		// The unique option name makes the claim atomic and independent of the object cache.
+		global $wpdb;
+		$burn = 'podnest_sso_claim_' . $claims['nonce'];
+		$claimed = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %d, 'no')",
+				$burn,
+				$now + 5 * MINUTE_IN_SECONDS
+			)
+		);
+		if ( 1 !== $claimed ) {
+			$fail();
+		}
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND option_value < %d LIMIT 50",
+				$wpdb->esc_like( 'podnest_sso_claim_' ) . '%',
+				$now
+			)
+		);
 
 		$user = podnest_sso_user( (int) ( $claims['uid'] ?? 0 ) );
 		if ( ! $user ) {
