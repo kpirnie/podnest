@@ -107,24 +107,20 @@ func (m *Manager) captureDRSite(ctx context.Context, s3 *s3Config, nodeID, passw
 	if err := initRepo(ctx, repo, env); err != nil {
 		return point, err
 	}
-	tag, err := m.copyOrdinaryDRSite(ctx, s3, site, siteType.HasDatabase(), repo, env)
+	tag, err := m.backupDRSite(ctx, site, repo, env)
 	if err != nil {
-		if ctx.Err() != nil {
-			return point, ctx.Err()
-		}
+		return point, err
 	}
-	if tag == "" {
-		tag, err = m.backupDRSite(ctx, site, repo, env)
-		if err != nil {
-			return point, err
-		}
+	snapshots, err := listResticSnapshots(ctx, repo, env)
+	if err != nil {
+		return point, err
 	}
-	point.Files, err = m.findSnapshot(ctx, repo, env, tag, "files")
+	point.Files, err = snapshotID(snapshots, tag, "files")
 	if err != nil {
 		return point, err
 	}
 	if siteType.HasDatabase() {
-		point.DB, err = m.findSnapshot(ctx, repo, env, tag, "db")
+		point.DB, err = snapshotID(snapshots, tag, "db")
 		if err != nil {
 			return point, err
 		}
@@ -133,13 +129,8 @@ func (m *Manager) captureDRSite(ctx context.Context, s3 *s3Config, nodeID, passw
 	if _, err := drSiteSnapshotRoot(ctx, repo, env, point.Files, site.Name, siteType.HasDatabase()); err != nil {
 		return point, err
 	}
-
-	// Check that repository trees and referenced data packs are intact. Restic
-	// copy already authenticates pack contents as it copies ordinary backups.
-	check := exec.CommandContext(ctx, resticBin, "-r", repo, "check")
-	check.Env = env
-	if err := check.Run(); err != nil {
-		return point, fmt.Errorf("verify site repository: %w", err)
+	if err := verifyDRSiteData(ctx, repo, env); err != nil {
+		return point, err
 	}
 	return point, nil
 }
@@ -149,58 +140,15 @@ func drSiteRepo(s3 *s3Config, nodeID, password string, siteID int64) (string, []
 	return repo, resticEnv(password, s3)
 }
 
-func (m *Manager) copyOrdinaryDRSite(ctx context.Context, s3 *s3Config, site *models.Site, hasDatabase bool, repo string, env []string) (string, error) {
-	ordinary, err := db.GetBackupRepo(m.db, site.ID)
-	if err != nil || ordinary == nil {
-		return "", err
+// verifyDRSiteData checks the repository and reads its data packs without
+// materializing a restore. A structural check alone does not read pack data.
+func verifyDRSiteData(ctx context.Context, repo string, env []string) error {
+	check := exec.CommandContext(ctx, resticBin, "-r", repo, "check", "--read-data")
+	check.Env = env
+	if err := check.Run(); err != nil {
+		return fmt.Errorf("verify site repository data: %w", err)
 	}
-	backups, err := db.ListBackups(m.db, site.ID)
-	if err != nil {
-		return "", err
-	}
-	source := s3RepoURL(s3.endpoint, s3.bucket, site.Name)
-	sourceEnv := resticEnv(ordinary.RepoPassword, s3)
-	for _, backup := range backups {
-		// A local-typed record can also have an S3 copy. Check the underlying
-		// repository instead of using the record's destination as proof.
-		files, err := m.findSnapshot(ctx, source, sourceEnv, backup.SnapshotID, "files")
-		if err != nil || !validDRSnapshotID(files) {
-			continue
-		}
-		ids := []string{files}
-		if hasDatabase {
-			database, err := m.findSnapshot(ctx, source, sourceEnv, backup.SnapshotID, "db")
-			if err != nil || !validDRSnapshotID(database) {
-				continue
-			}
-			ids = append(ids, database)
-		}
-		if !validDRKey(ordinary.RepoPassword) {
-			return "", errors.New("invalid ordinary repository password")
-		}
-		reader, writer, err := os.Pipe()
-		if err != nil {
-			return "", err
-		}
-		_, writeErr := writer.WriteString(ordinary.RepoPassword)
-		if err := errors.Join(writeErr, writer.Close()); err != nil {
-			reader.Close()
-			return "", err
-		}
-		cmd := exec.CommandContext(ctx, resticBin, append([]string{
-			"-r", repo, "copy", "--from-repo", source, "--from-password-file", "/proc/self/fd/3",
-		}, ids...)...)
-		cmd.Env = append(env, "RESTIC_FROM_PASSWORD=", "RESTIC_FROM_PASSWORD_COMMAND=")
-		cmd.ExtraFiles = []*os.File{reader}
-		copyErr := cmd.Run()
-		reader.Close()
-		if copyErr == nil {
-			return backup.SnapshotID, nil
-		}
-		// Prefer a new backup if the latest entry could not be copied.
-		return "", fmt.Errorf("copy ordinary site backup: %w", copyErr)
-	}
-	return "", nil
+	return nil
 }
 
 func (m *Manager) backupDRSite(ctx context.Context, site *models.Site, repo string, env []string) (string, error) {
@@ -327,6 +275,9 @@ func (m *Manager) retainedDRSite(ctx context.Context, s3 *s3Config, nodeID, pass
 		if err := cmd.Run(); err != nil {
 			return point, fmt.Errorf("verify retained site recovery snapshot: %w", err)
 		}
+	}
+	if err := verifyDRSiteData(ctx, repo, env); err != nil {
+		return point, err
 	}
 	return point, nil
 }
