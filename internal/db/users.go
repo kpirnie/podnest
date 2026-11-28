@@ -160,22 +160,32 @@ func UpdateUser(db *sql.DB, u *models.User) error {
 	return err
 }
 
-// UpdatePassword updates a user's password hash
-func UpdatePassword(db *sql.DB, id int64, hash string) error {
-
-	// capture the current time to set as the updated timestamp
-	now := time.Now().UTC()
-
-	// execute the update statement to modify the user's password hash and return any error that occurs
-	_, err := db.Exec(`UPDATE kppn_users SET pword=?, updated=? WHERE id=?`, hash, now, id)
+// UpdatePassword changes the hash, clears TOTP state, and revokes login
+// credentials in a single transaction.
+func UpdatePassword(database *sql.DB, id int64, hash string) error {
+	tx, err := database.Begin()
 	if err != nil {
-		logger.Error("UpdatePassword: failed to update password for user %d: %v", id, err)
 		return err
 	}
+	defer tx.Rollback()
 
-	// log the successful update of the user's password and return nil error
-	logger.Debug("Updated password for user %d", id)
-	return err
+	res, err := tx.Exec(`UPDATE kppn_users SET pword=?, totp_secret='', totp_enabled=0,
+		totp_last_counter=0, updated=datetime('now') WHERE id=?`, hash, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return sql.ErrNoRows
+	}
+	if err := clearTOTPRecovery(tx, id); err != nil {
+		return err
+	}
+	if err := revokeUserSessions(tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteUser removes a user — will fail if they own sites (ON DELETE RESTRICT)
@@ -212,30 +222,62 @@ func SetTOTPSalt(db *sql.DB, id int64, salt string) error {
 }
 
 // UpdateTOTPSecret replaces the stored TOTP secret without touching the enabled flag.
-func UpdateTOTPSecret(db *sql.DB, id int64, secret string) error {
-	_, err := db.Exec(`UPDATE kppn_users SET totp_secret=?, updated=datetime('now') WHERE id=?`, secret, id)
+func UpdateTOTPSecret(db *sql.DB, user *models.User, secret string) error {
+	_, err := db.Exec(`UPDATE kppn_users SET totp_secret=?, updated=datetime('now')
+		WHERE id=? AND pword=? AND totp_secret=? AND totp_enabled=1`, secret, user.ID, user.PWord, user.TOTPSecret)
 	if err != nil {
-		logger.Error("UpdateTOTPSecret: failed for user %d: %v", id, err)
+		logger.Error("UpdateTOTPSecret: failed for user %d: %v", user.ID, err)
 	}
 	return err
 }
 
-// EnableTOTP activates TOTP for the user (secret must already be stored).
-func EnableTOTP(db *sql.DB, id int64) error {
-	_, err := db.Exec(`UPDATE kppn_users SET totp_enabled=1, updated=datetime('now') WHERE id=?`, id)
+// DisableTOTP clears the factor, recovery codes, and pending login tokens
+// together. Administrator resets also revoke established sessions.
+func DisableTOTP(database *sql.DB, id int64, revoke bool) error {
+	tx, err := database.Begin()
 	if err != nil {
-		logger.Error("EnableTOTP: failed for user %d: %v", id, err)
+		return err
 	}
-	return err
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`UPDATE kppn_users SET totp_secret='', totp_enabled=0,
+		totp_last_counter=0, updated=datetime('now') WHERE id=?`, id); err != nil {
+		return err
+	}
+	if err := clearTOTPRecovery(tx, id); err != nil {
+		return err
+	}
+	if revoke {
+		if err := revokeUserSessions(tx, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
-// DisableTOTP clears the TOTP secret and disables TOTP for the user.
-func DisableTOTP(db *sql.DB, id int64) error {
-	_, err := db.Exec(`UPDATE kppn_users SET totp_secret='', totp_enabled=0, updated=datetime('now') WHERE id=?`, id)
-	if err != nil {
-		logger.Error("DisableTOTP: failed for user %d: %v", id, err)
+func clearTOTPRecovery(tx *sql.Tx, id int64) error {
+	for _, query := range []string{
+		`DELETE FROM kppn_totp_backup_codes WHERE uid=?`,
+		`DELETE FROM kppn_totp_pending WHERE uid=?`,
+	} {
+		if _, err := tx.Exec(query, id); err != nil {
+			return err
+		}
 	}
-	return err
+	return nil
+}
+
+func revokeUserSessions(tx *sql.Tx, id int64) error {
+	for _, query := range []string{
+		`DELETE FROM kppn_sessions WHERE uid=?`,
+		`DELETE FROM kppn_pma_sessions WHERE user_id=?`,
+		`DELETE FROM kppn_pma_tokens WHERE user_id=?`,
+	} {
+		if _, err := tx.Exec(query, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ConsumeTOTPCounter records counter as used for a user, returning false when

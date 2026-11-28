@@ -30,6 +30,23 @@ func CreateSession(db *sql.DB, s *models.Session) error {
 	return err
 }
 
+// CreatePasswordSession issues a session only if the credentials just checked
+// are still current when the session is written.
+func CreatePasswordSession(database *sql.DB, session *models.Session, passwordHash string) error {
+	res, err := database.Exec(`INSERT INTO kppn_sessions (id, uid, expires_at, csrf_token)
+		SELECT ?, id, ?, ? FROM kppn_users
+		WHERE id=? AND pword=? AND totp_enabled=0 AND blocked=0`,
+		hashToken(session.ID), session.ExpiresAt.UTC(), session.CSRFToken, session.UID, passwordHash)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return sql.ErrNoRows
+	}
+	return err
+}
+
 // GetSession retrieves a session by token, returns nil if not found or expired
 func GetSession(db *sql.DB, id string) (*models.Session, error) {
 

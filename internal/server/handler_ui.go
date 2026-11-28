@@ -153,19 +153,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 		// TOTP is required — issue a pending token and redirect to the TOTP step
 		if result.TOTPRequired {
-			pendingToken, err := models.GenerateSessionID()
-			if err != nil {
-				logger.Error("failed to generate TOTP pending token: %v", err)
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			if err := db.CreateTOTPPending(s.cfg.DB, pendingToken, result.UserID, auth.TOTPPendingDuration); err != nil {
-				logger.Error("failed to store TOTP pending token: %v", err)
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			auth.SetTOTPPendingCookie(w, r, pendingToken)
-			auth.StashTOTPKey(pendingToken, result.TOTPKey, auth.TOTPPendingDuration)
+			auth.SetTOTPPendingCookie(w, r, result.PendingToken)
+			auth.StashTOTPKey(result.PendingToken, result.TOTPKey, auth.TOTPPendingDuration)
 			http.Redirect(w, r, "/login/totp", http.StatusSeeOther)
 			return
 		}
@@ -265,7 +254,7 @@ func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 
 		// load the user's TOTP secret
 		user, err := db.GetUserByID(s.cfg.DB, pending.UID)
-		if err != nil || user == nil {
+		if err != nil || user == nil || user.Blocked || !user.TOTPEnabled {
 			auth.ClearTOTPPendingCookie(w, r)
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
@@ -317,28 +306,25 @@ func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 			logger.Debug("user '%s' authenticated with backup code", user.UName)
 		}
 
-		// TOTP verified — consume the pending token and create a full session
-		consumed, _ := db.DeleteTOTPPending(s.cfg.DB, pendingToken)
+		sessionID, err := auth.CreateTOTPSession(s.cfg.DB, pendingToken, user)
+		if err != nil {
+			logger.Error("failed to create session after TOTP for user %d: %v", user.ID, err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
 		auth.ClearTOTPPendingCookie(w, r)
-		if !consumed {
-			logger.Warn("TOTP pending token already consumed for user %d", user.ID)
+		if sessionID == "" {
+			auth.DropTOTPKey(pendingToken)
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
 		auth.RecordSuccessfulLogin(ip)
 
-		// lazily encrypt a plaintext secret now that the password-derived key is in hand
+		// Lazily encrypt an unchanged legacy plaintext secret.
 		if totpKey != nil && !auth.IsEncryptedTOTPSecret(user.TOTPSecret) {
 			if enc, encErr := auth.EncryptTOTPSecret(totpKey, user.TOTPSecret); encErr == nil {
-				_ = db.UpdateTOTPSecret(s.cfg.DB, user.ID, enc)
+				_ = db.UpdateTOTPSecret(s.cfg.DB, user, enc)
 			}
-		}
-
-		sessionID, _, err := auth.CreateSession(s.cfg.DB, user.ID)
-		if err != nil {
-			logger.Error("failed to create session after TOTP for user %d: %v", user.ID, err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
 		}
 
 		// hand the derived key from the pending token to the new session

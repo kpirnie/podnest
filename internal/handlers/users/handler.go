@@ -291,15 +291,8 @@ func (h *Handler) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 			apiutil.Error(w, http.StatusInternalServerError, err)
 			return
 		}
-		logger.Debug("invalidating all sessions for user %d after password change", target.ID)
-		_ = db.DeleteUserSessions(h.DB, target.ID)
-		_ = db.DeletePMASessionsByUser(h.DB, target.ID)
+		target.TOTPEnabled = false
 
-		// the TOTP secret is encrypted with a key derived from the old password — force re-enrollment
-		if target.TOTPEnabled {
-			_ = db.DisableTOTP(h.DB, target.ID)
-			_ = db.DeleteBackupCodes(h.DB, target.ID)
-		}
 	}
 
 	logger.Debug("updated user %d: %s", target.ID, target.UName)
@@ -503,26 +496,18 @@ func (h *Handler) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	}
 
 	counter, valid := auth.VerifyTOTP(secret, req.Code)
-	if valid && !db.ConsumeTOTPCounter(h.DB, target.ID, counter) {
-		logger.Warn("apiTOTPConfirm: replayed TOTP code for user %d", target.ID)
-		valid = false
-	}
 	if !valid {
 		apiutil.ErrorMsg(w, http.StatusUnprocessableEntity, "invalid TOTP code")
 		return
 	}
 
-	// the secret is always the caller's own now, so the key is always available
-	if totpKey != nil && !auth.IsEncryptedTOTPSecret(fresh.TOTPSecret) {
-		if enc, encErr := auth.EncryptTOTPSecret(totpKey, fresh.TOTPSecret); encErr == nil {
-			_ = db.UpdateTOTPSecret(h.DB, target.ID, enc)
+	storedSecret := fresh.TOTPSecret
+	if totpKey != nil && !auth.IsEncryptedTOTPSecret(storedSecret) {
+		storedSecret, err = auth.EncryptTOTPSecret(totpKey, secret)
+		if err != nil {
+			apiutil.Error(w, http.StatusInternalServerError, err)
+			return
 		}
-	}
-
-	if err := db.EnableTOTP(h.DB, target.ID); err != nil {
-		logger.Error("apiTOTPConfirm: failed to enable TOTP for user %d: %v", target.ID, err)
-		apiutil.Error(w, http.StatusInternalServerError, err)
-		return
 	}
 
 	backupCodes, err := auth.GenerateBackupCodes(8)
@@ -531,9 +516,14 @@ func (h *Handler) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		apiutil.Error(w, http.StatusInternalServerError, err)
 		return
 	}
-	if err := db.StoreBackupCodes(h.DB, target.ID, backupCodes); err != nil {
-		logger.Error("apiTOTPConfirm: failed to store backup codes for user %d: %v", target.ID, err)
+	confirmed, err := db.ConfirmTOTP(h.DB, fresh, storedSecret, counter, backupCodes)
+	if err != nil {
+		logger.Error("apiTOTPConfirm: failed to confirm TOTP for user %d: %v", target.ID, err)
 		apiutil.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !confirmed {
+		apiutil.ErrorMsg(w, http.StatusUnprocessableEntity, "invalid or stale TOTP setup")
 		return
 	}
 
@@ -566,21 +556,11 @@ func (h *Handler) apiTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := db.DisableTOTP(h.DB, target.ID); err != nil {
+	if err := db.DisableTOTP(h.DB, target.ID, caller.ID != target.ID); err != nil {
 		logger.Error("apiTOTPDisable: failed for user %d: %v", target.ID, err)
 		apiutil.Error(w, http.StatusInternalServerError, err)
 		return
 	}
-	_ = db.DeleteBackupCodes(h.DB, target.ID)
-
-	// an admin stripping someone else's factor is the recovery path — drop the
-	// target's sessions so a removed factor cannot be paired with a session that
-	// was already open when it was removed
-	if caller.ID != target.ID {
-		_ = db.DeleteUserSessions(h.DB, target.ID)
-		_ = db.DeletePMASessionsByUser(h.DB, target.ID)
-	}
-
 	logger.Debug("TOTP disabled for user %d by caller %d", target.ID, caller.ID)
 	w.WriteHeader(http.StatusNoContent)
 }

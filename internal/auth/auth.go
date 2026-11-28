@@ -55,7 +55,7 @@ var loginDummyHash, _ = bcrypt.GenerateFromPassword([]byte("podnest-login-timing
 type LoginResult struct {
 	SessionID    string
 	TOTPRequired bool
-	UserID       int64
+	PendingToken string
 	TOTPKey      []byte
 }
 
@@ -132,7 +132,7 @@ func GenerateDBUser() (string, error) {
 
 // Login verifies credentials. When TOTP is not enabled it creates and returns
 // a full session. When TOTP is enabled it returns TOTPRequired=true so the
-// caller can issue a short-lived pending token and redirect to the TOTP step.
+// caller can set the pending cookie and redirect to the TOTP step.
 func Login(database *sql.DB, uname, password string) (*LoginResult, error) {
 
 	// Retrieve the user by username
@@ -184,8 +184,18 @@ func Login(database *sql.DB, uname, password string) (*LoginResult, error) {
 
 	// If TOTP is enabled, signal the caller to handle the second step
 	if user.TOTPEnabled {
+		token, err := models.GenerateSessionID()
+		if err != nil {
+			return nil, err
+		}
+		if err := db.CreateTOTPPending(database, token, user, TOTPPendingDuration); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrInvalidCredentials
+			}
+			return nil, err
+		}
 		logger.Debug("TOTP required for user: %s", uname)
-		return &LoginResult{TOTPRequired: true, UserID: user.ID, TOTPKey: totpKey}, nil
+		return &LoginResult{TOTPRequired: true, PendingToken: token, TOTPKey: totpKey}, nil
 	}
 
 	// Generate a new session ID
@@ -211,7 +221,10 @@ func Login(database *sql.DB, uname, password string) (*LoginResult, error) {
 	}
 
 	// Store the session in the database
-	if err := db.CreateSession(database, session); err != nil {
+	if err := db.CreatePasswordSession(database, session, user.PWord); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrInvalidCredentials
+		}
 		logger.Error("failed to create session: %v", err)
 		return nil, err
 	}
@@ -225,7 +238,7 @@ func Login(database *sql.DB, uname, password string) (*LoginResult, error) {
 	return &LoginResult{SessionID: sessionID}, nil
 }
 
-// CreateSession builds a full session for a user (used after TOTP verification).
+// CreateSession builds a full session for a user authenticated by node SSO.
 func CreateSession(database *sql.DB, userID int64) (string, string, error) {
 	sessionID, err := models.GenerateSessionID()
 	if err != nil {
@@ -245,6 +258,26 @@ func CreateSession(database *sql.DB, userID int64) (string, string, error) {
 		return "", "", err
 	}
 	return sessionID, csrfToken, nil
+}
+
+// CreateTOTPSession completes a verified pending login and returns its session ID.
+func CreateTOTPSession(database *sql.DB, token string, user *models.User) (string, error) {
+	id, err := models.GenerateSessionID()
+	if err != nil {
+		return "", err
+	}
+	csrf, err := models.GenerateSessionID()
+	if err != nil {
+		return "", err
+	}
+	session := &models.Session{
+		ID: id, UID: user.ID, ExpiresAt: time.Now().UTC().Add(SessionDuration), CSRFToken: csrf,
+	}
+	ok, err := db.CompleteTOTPLogin(database, token, user, session)
+	if err != nil || !ok {
+		return "", err
+	}
+	return id, nil
 }
 
 // SetTOTPPendingCookie writes the short-lived TOTP pending cookie.

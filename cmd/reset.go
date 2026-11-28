@@ -78,21 +78,6 @@ func runReset(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// clear TOTP secret and disable it
-	if err := db.DisableTOTP(database, user.ID); err != nil {
-		return err
-	}
-
-	// delete any backup codes
-	if err := db.DeleteBackupCodes(database, user.ID); err != nil {
-		return err
-	}
-
-	// invalidate all existing sessions so the old password can't be reused
-	if err := db.DeleteUserSessions(database, user.ID); err != nil {
-		return err
-	}
-
 	logger.Info("User '%s' password reset and TOTP cleared successfully.\n", resetUsername)
 	return nil
 }
