@@ -805,10 +805,10 @@ func (m *Manager) Export(ctx context.Context, site *models.Site, backup *models.
 	if err != nil {
 		return fmt.Errorf("export: %w", err)
 	}
-	return m.exportSiteSnapshots(ctx, site, backup, source.repo, source.env, source.files, source.database, filepath.Join(m.appPath, "sites", site.Name), w)
+	return m.exportSiteSnapshots(ctx, site, backup, source.repo, source.env, source.files, source.database, filepath.Join(m.appPath, "sites", site.Name), w, nil)
 }
 
-func (m *Manager) exportSiteSnapshots(ctx context.Context, site *models.Site, backup *models.Backup, repoPath string, env []string, fileSnapID, dbSnapID, archiveRoot string, w io.Writer) error {
+func (m *Manager) exportSiteSnapshots(ctx context.Context, site *models.Site, backup *models.Backup, repoPath string, env []string, fileSnapID, dbSnapID, archiveRoot string, w io.Writer, beforeStream func() error) error {
 
 	logger.Debug("Export: fileSnapID=%q", fileSnapID)
 
@@ -836,6 +836,47 @@ func (m *Manager) exportSiteSnapshots(ctx context.Context, site *models.Site, ba
 	// restic restores to tmpDir + original absolute path, e.g.
 	// tmpDir/home/sites/sites/testsite/html/...
 	siteRestoreDir := filepath.Join(tmpDir, archiveRoot)
+
+	info, err := os.Lstat(siteRestoreDir)
+	if err != nil {
+		return fmt.Errorf("export: locate restored site: %w", err)
+	}
+	if !info.IsDir() {
+		return errors.New("export: restored site path is not a directory")
+	}
+
+	// Stage the complete SQL dump on disk before writing any archive bytes.
+	var spill *os.File
+	var dumpSize int64
+	if dbSnapID != "" {
+		spill, err = os.CreateTemp(tmpDir, "podnest-dbdump-*.sql")
+		if err != nil {
+			return fmt.Errorf("export: create db spill: %w", err)
+		}
+		defer spill.Close()
+		dbCmd := exec.CommandContext(ctx, resticBin, "-r", repoPath, "dump", dbSnapID, "db_dump.sql")
+		dbCmd.Env = env
+		dbCmd.Stdout = spill
+		if err := dbCmd.Run(); err != nil {
+			return fmt.Errorf("export: restic dump db: %w", err)
+		}
+		info, err := spill.Stat()
+		if err != nil {
+			return fmt.Errorf("export: stat db spill: %w", err)
+		}
+		dumpSize = info.Size()
+		if _, err := spill.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("export: rewind db spill: %w", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if beforeStream != nil {
+		if err := beforeStream(); err != nil {
+			return err
+		}
+	}
 
 	// staging succeeded — signal the caller that headers may now be written
 	if h, ok := w.(interface{ ExportReady() }); ok {
@@ -897,45 +938,11 @@ func (m *Manager) exportSiteSnapshots(ctx context.Context, site *models.Site, ba
 		return fmt.Errorf("export: walk restore dir: %w", err)
 	}
 
-	// only sites with a MariaDB container have a DB snapshot
-	if dbSnapID != "" {
-
-		// spill the dump to disk — tar needs the size up front and the dump can
-		// be multiple gigabytes, far too large to hold in memory
-		spill, err := os.CreateTemp(tmpDir, "podnest-dbdump-*.sql")
-		if err != nil {
-			return fmt.Errorf("export: create db spill: %w", err)
-		}
-		defer os.Remove(spill.Name())
-		defer spill.Close()
-
-		// setup the command to dump the DB snapshot
-		dbCmd := exec.CommandContext(ctx, resticBin,
-			"-r", repoPath, "dump", dbSnapID, "db_dump.sql",
-		)
-		dbCmd.Env = env
-		dbCmd.Stdout = spill
-
-		// run the restic dump command, streaming the SQL to the spill file
-		if err := dbCmd.Run(); err != nil {
-			return fmt.Errorf("export: restic dump db: %w", err)
-		}
-
-		// size the tar entry from the spilled file
-		st, err := spill.Stat()
-		if err != nil {
-			return fmt.Errorf("export: stat db spill: %w", err)
-		}
-
-		// rewind before streaming the spill into the archive
-		if _, err := spill.Seek(0, io.SeekStart); err != nil {
-			return fmt.Errorf("export: rewind db spill: %w", err)
-		}
-
+	if spill != nil {
 		// write db_dump.sql as a top-level entry in the archive
 		if err := tw.WriteHeader(&tar.Header{
 			Name:    "db_dump.sql",
-			Size:    st.Size(),
+			Size:    dumpSize,
 			Mode:    0644,
 			ModTime: backup.Created,
 		}); err != nil {

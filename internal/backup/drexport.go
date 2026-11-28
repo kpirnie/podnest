@@ -210,7 +210,7 @@ func (m *Manager) ExportDRSite(ctx context.Context, siteID int64, w io.Writer) e
 			return err
 		}
 		return m.exportSiteSnapshots(ctx, &models.Site{ID: siteID, Name: site.Name}, &models.Backup{Created: point.Verified, Domains: site.Domains},
-			repo, env, site.Files, site.DB, archiveRoot, w)
+			repo, env, site.Files, site.DB, archiveRoot, w, lock.Close)
 	}
 	return errors.New("site is absent from the latest disaster recovery point")
 }
