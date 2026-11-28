@@ -23,17 +23,18 @@ import (
 // the client
 type respCapture struct {
 	http.ResponseWriter
-	store   *cache.Store
-	set     cache.Settings
-	primary string
-	req     http.Header
-	names   []string
-	hdr     http.Header
-	status  int
-	ttl     time.Duration
-	body    cache.Builder
-	wrote   bool
-	active  bool
+	store      *cache.Store
+	generation uint64
+	set        cache.Settings
+	primary    string
+	req        http.Header
+	names      []string
+	hdr        http.Header
+	status     int
+	ttl        time.Duration
+	body       cache.Builder
+	wrote      bool
+	active     bool
 }
 
 // WriteHeader decides whether the response is cacheable before passing it on;
@@ -131,7 +132,7 @@ func (c *respCapture) finish() {
 		Chunks:  chunks,
 		Length:  length,
 		Expires: time.Now().Add(c.ttl),
-	}, c.set.Memory)
+	}, c.set.Memory, c.generation)
 }
 
 // respCacheBegin serves a cache hit when one exists, reporting served=true. On a
@@ -151,7 +152,8 @@ func (p *Proxy) respCacheBegin(w http.ResponseWriter, r *http.Request, siteID in
 
 	primary := p.respCacheKey(r)
 	store := p.respCache.Store(siteID)
-	if e, ok := store.Get(primary, r.Header, time.Now()); ok {
+	e, generation := store.Get(primary, r.Header, time.Now())
+	if e != nil {
 		serveCached(w, r, e)
 		return true, w, noop
 	}
@@ -159,7 +161,7 @@ func (p *Proxy) respCacheBegin(w http.ResponseWriter, r *http.Request, siteID in
 		return false, w, noop
 	}
 
-	c := &respCapture{ResponseWriter: w, store: store, set: set, primary: primary, req: r.Header}
+	c := &respCapture{ResponseWriter: w, store: store, generation: generation, set: set, primary: primary, req: r.Header}
 	return false, c, c.finish
 }
 

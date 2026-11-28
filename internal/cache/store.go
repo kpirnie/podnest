@@ -31,12 +31,13 @@ type Entry struct {
 // Store holds one site's cached responses and evicts the least recently used
 // entries once the site's memory cap is exceeded
 type Store struct {
-	mu      sync.Mutex
-	entries map[string]*list.Element
-	order   *list.List
-	vary    map[string][]string
-	counts  map[string]int
-	used    int64
+	mu         sync.Mutex
+	generation uint64
+	entries    map[string]*list.Element
+	order      *list.List
+	vary       map[string][]string
+	counts     map[string]int
+	used       int64
 }
 
 // newStore returns an empty Store
@@ -99,31 +100,31 @@ func headerSize(h http.Header) int64 {
 }
 
 // Get returns the live entry for a primary key and request, refreshing its
-// recency; an expired entry is removed and reported as a miss
-func (s *Store) Get(primary string, reqHeader http.Header, now time.Time) (*Entry, bool) {
+// recency. It also returns the generation to use when filling a miss.
+func (s *Store) Get(primary string, reqHeader http.Header, now time.Time) (*Entry, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	names, ok := s.vary[primary]
 	if !ok {
-		return nil, false
+		return nil, s.generation
 	}
 	el, ok := s.entries[variantKey(primary, names, reqHeader)]
 	if !ok {
-		return nil, false
+		return nil, s.generation
 	}
 	e := el.Value.(*Entry)
 	if !now.Before(e.Expires) {
 		s.remove(el)
-		return nil, false
+		return nil, s.generation
 	}
 	s.order.MoveToFront(el)
-	return e, true
+	return e, s.generation
 }
 
 // Put stores an entry, evicting least recently used entries to stay within max
-// bytes; an entry that cannot fit on its own is dropped
-func (s *Store) Put(primary string, names []string, reqHeader http.Header, e *Entry, max int64) {
+// bytes. Fills from before a purge are discarded.
+func (s *Store) Put(primary string, names []string, reqHeader http.Header, e *Entry, max int64, generation uint64) {
 	e.primary = primary
 	e.key = variantKey(primary, names, reqHeader)
 	e.size = int64(len(e.key)) + e.Length + headerSize(e.Header)
@@ -133,6 +134,10 @@ func (s *Store) Put(primary string, names []string, reqHeader http.Header, e *En
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if generation != s.generation {
+		return
+	}
 
 	if old, ok := s.entries[e.key]; ok {
 		s.remove(old)
@@ -155,6 +160,7 @@ func (s *Store) Resize(max int64) {
 func (s *Store) Purge() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.generation++
 	s.entries = make(map[string]*list.Element)
 	s.order.Init()
 	s.vary = make(map[string][]string)

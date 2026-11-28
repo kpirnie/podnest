@@ -32,6 +32,25 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 )
 
+// responseCopyBufferPool reuses the standard reverse proxy copy buffer size.
+type responseCopyBufferPool struct {
+	pool sync.Pool
+}
+
+var proxyResponseBuffers = &responseCopyBufferPool{
+	pool: sync.Pool{New: func() any { return new([32 * 1024]byte) }},
+}
+
+// Get returns a response copy buffer.
+func (p *responseCopyBufferPool) Get() []byte {
+	return p.pool.Get().(*[32 * 1024]byte)[:]
+}
+
+// Put returns a response copy buffer to the pool.
+func (p *responseCopyBufferPool) Put(buf []byte) {
+	p.pool.Put((*[32 * 1024]byte)(buf))
+}
+
 // domainEntry holds the routing target for a registered domain
 type domainEntry struct {
 	port     int
@@ -795,8 +814,8 @@ func (p *Proxy) getOrCreateProxy(port int) *httputil.ReverseProxy {
 
 	// fire up the proxy
 	rp := &httputil.ReverseProxy{
-		Transport: tr,
-		// The standard proxy still flushes SSE and unknown-length streams immediately.
+		Transport:  tr,
+		BufferPool: proxyResponseBuffers,
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
 			req.Out.Host = req.In.Host

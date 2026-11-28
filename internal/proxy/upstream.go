@@ -192,7 +192,8 @@ func newReverseProxy(target *url.URL, transport *http.Transport, passHost bool, 
 
 	// return the proxy
 	return &httputil.ReverseProxy{
-		Transport: transport,
+		Transport:  transport,
+		BufferPool: proxyResponseBuffers,
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
 
