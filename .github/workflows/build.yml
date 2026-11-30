@@ -56,7 +56,11 @@ jobs:
 
   release-pdnctl:
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: build-and-push
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    concurrency:
+      group: pdnctl-release-${{ github.ref }}
+      cancel-in-progress: true
     permissions:
       contents: write
 
@@ -69,18 +73,59 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Determine pdnctl release channel
+        id: release
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [[ "$REF" == refs/tags/* ]]; then
+            echo "TAG=$REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "VERSION=$REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "PRERELEASE=false" >> "$GITHUB_OUTPUT"
+            echo "LATEST=true" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "$REF" == refs/heads/main ]]; then
+              CHANNEL=rc
+            else
+              CHANNEL=beta
+            fi
+
+            echo "TAG=$CHANNEL" >> "$GITHUB_OUTPUT"
+            echo "VERSION=$CHANNEL-${SHA:0:12}" >> "$GITHUB_OUTPUT"
+            echo "PRERELEASE=true" >> "$GITHUB_OUTPUT"
+            echo "LATEST=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build pdnctl binaries
+        env:
+          VERSION: ${{ steps.release.outputs.VERSION }}
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
-            -ldflags="-s -w -X podnest/internal/version.AppVersion=${{ github.ref_name }}" \
+            -ldflags="-s -w -X podnest/internal/version.AppVersion=$VERSION" \
             -o pdnctl-linux-amd64 ./cmd/pdnctl/
+
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
-            -ldflags="-s -w -X podnest/internal/version.AppVersion=${{ github.ref_name }}" \
+            -ldflags="-s -w -X podnest/internal/version.AppVersion=$VERSION" \
             -o pdnctl-linux-arm64 ./cmd/pdnctl/
+
+      - name: Update rolling channel tag
+        if: steps.release.outputs.PRERELEASE == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.TAG }}
+        run: |
+          git tag -f "$TAG" HEAD
+          git push --force origin "refs/tags/$TAG"
 
       - name: Create release and attach binaries
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.release.outputs.TAG }}
+          name: ${{ steps.release.outputs.TAG }}
+          prerelease: ${{ steps.release.outputs.PRERELEASE }}
+          make_latest: ${{ steps.release.outputs.LATEST }}
+          fail_on_unmatched_files: true
           files: |
             pdnctl-linux-amd64
             pdnctl-linux-arm64
