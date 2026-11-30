@@ -39,10 +39,6 @@ func init() {
 
 // runUpdate carries out the pull + tag rewrite + restart
 func runUpdate() error {
-	// refresh the host binary first; a failure here must not block the image update
-	if err := selfUpdate(); err != nil {
-		fmt.Printf("WARNING: pdnctl self-update skipped: %v\n", err)
-	}
 
 	s, err := loadState()
 	if err != nil {
@@ -61,6 +57,11 @@ func runUpdate() error {
 			return fmt.Errorf("--version must be latest, rc, beta, or vX.Y.Z")
 		}
 		ver = updateVersion
+	}
+
+	// refresh the host binary from the selected release channel
+	if err := selfUpdate(ver); err != nil {
+		return fmt.Errorf("pdnctl self-update failed for channel %s: %w", ver, err)
 	}
 
 	// rewrite the image tag in the installed unit so the service runs the
