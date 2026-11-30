@@ -20,13 +20,19 @@ import (
 )
 
 // where the release binaries are published — matches bootstrap.sh
-const pdnctlAssetURL = "https://github.com/kpirnie/podnest/releases/latest/download/pdnctl-linux-"
+const pdnctlAssetURL = "https://github.com/kpirnie/podnest/releases/"
 
 // leading bytes of a Linux ELF executable
 var elfMagic = []byte{0x7f, 'E', 'L', 'F'}
 
 // selfUpdate replaces the running pdnctl binary with the newest release asset
-func selfUpdate() error {
+func selfUpdate(channel string) error {
+
+	// validate the requested release channel
+	if !validVersion(channel) {
+		return fmt.Errorf("invalid pdnctl release channel: %s", channel)
+	}
+
 	var arch string
 	switch runtime.GOARCH {
 	case "amd64", "arm64":
@@ -35,12 +41,14 @@ func selfUpdate() error {
 		return fmt.Errorf("unsupported architecture: %s", runtime.GOARCH)
 	}
 
-	// skip the download when the running binary already matches the newest tag
-	latest, newer := version.CheckLatest()
-	if latest != "" && !newer {
-		fmt.Printf(">>> pdnctl %s is current\n", version.AppVersion)
-		return nil
+	// resolve the download URL for the requested release channel
+	assetURL := pdnctlAssetURL + "latest/download/"
+
+	if channel != "latest" {
+		assetURL = pdnctlAssetURL + "download/" + channel + "/"
 	}
+
+	assetURL += "pdnctl-linux-" + arch
 
 	// resolve through symlinks so the real file is replaced, not the link
 	exe, err := os.Executable()
@@ -52,7 +60,7 @@ func selfUpdate() error {
 		return err
 	}
 
-	body, err := fetchAsset(pdnctlAssetURL + arch)
+	body, err := fetchAsset(assetURL)
 	if err != nil {
 		return err
 	}
@@ -60,6 +68,17 @@ func selfUpdate() error {
 	// into place and leave the host without a working pdnctl
 	if !bytes.HasPrefix(body, elfMagic) {
 		return fmt.Errorf("downloaded pdnctl-linux-%s is not an executable", arch)
+	}
+
+	// compare the downloaded binary with the installed executable
+	current, err := os.ReadFile(exe)
+	if err != nil {
+		return fmt.Errorf("read installed pdnctl binary: %w", err)
+	}
+
+	if bytes.Equal(current, body) {
+		fmt.Printf(">>> pdnctl %s is current (%s)\n", version.AppVersion, channel)
+		return nil
 	}
 
 	// stage alongside the target so the swap is a same-filesystem rename
@@ -74,11 +93,7 @@ func selfUpdate() error {
 		return err
 	}
 
-	if latest != "" {
-		fmt.Printf(">>> pdnctl updated: %s -> %s (takes effect on the next run)\n", version.AppVersion, latest)
-	} else {
-		fmt.Printf(">>> pdnctl updated to the newest release (takes effect on the next run)\n")
-	}
+	fmt.Printf(">>> pdnctl updated from channel %s (takes effect on the next run)\n", channel)
 	return nil
 }
 
