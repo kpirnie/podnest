@@ -128,6 +128,11 @@ func runInstall(recoverData func(*user.User, int, string) error) error {
 		return fmt.Errorf("already installed (%s exists) — run: pdnctl update", statePath)
 	}
 
+	// synchronize the host binary with the selected installation channel
+	if err := selfUpdate(installVersion); err != nil {
+		return fmt.Errorf("pdnctl self-update failed for channel %s: %w", installVersion, err)
+	}
+
 	tz := detectTZ()
 
 	// 1. account + rootless prerequisites
