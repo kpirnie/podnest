@@ -24,6 +24,8 @@ A self-hosted web hosting control panel. Create and run WordPress, PHP, Node.js,
 
 Each site pod is provisioned with nginx as the reverse proxy and optionally Varnish as an in-memory HTTP cache layer in front of nginx. WordPress and PHP sites also include PHP-FPM, MariaDB, and Valkey (Redis-compatible object cache), plus a short-lived (60s by default) nginx FastCGI page cache that bypasses wp-admin, logged-in WordPress users, and PHP session holders. Node.js, .NET, and Python sites include MariaDB and Valkey (Redis-compatible object cache). Static HTML sites get nginx and optionally Varnish only. Reverse Proxy sites route traffic to an upstream URL with no containers of their own. The built-in proxy also keeps a per-site in-memory response cache (Proxy Cache, on by default, every site type): `GET` and `HEAD` responses up to 1 MiB are stored in 4 KiB chunks and served straight from memory, 60s by default, with the TTL either fixed or taken from the upstream `Cache-Control` (capped at the configured TTL). Each site is limited to 128M by default (256M maximum) and evicts its least recently used entries first. Requests with an `Authorization` header, WordPress logged-in or PHP session cookies, and responses that set cookies or forbid caching are never cached.
 
+The built-in reverse proxy obtains both ECDSA P-384 and RSA 4096 certificates from Let's Encrypt for each domain, including the admin domain. It prefers P-384 for clients that support it and uses RSA 4096 for other compatible clients.
+
 **Supported site types:**
 
 | Type | Runtimes Available |
