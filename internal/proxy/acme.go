@@ -39,6 +39,8 @@ type acmeHTTPToken struct {
 type acmeManager struct {
 	cacheDir   string
 	hostPolicy func(context.Context, string) error
+	runCtx     context.Context
+	cancel     context.CancelFunc
 
 	clientMu sync.Mutex
 	client   *acme.Client
@@ -57,9 +59,12 @@ type acmeManager struct {
 }
 
 func newACMEManager(cacheDir string, hostPolicy func(context.Context, string) error) *acmeManager {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &acmeManager{
 		cacheDir:     cacheDir,
 		hostPolicy:   hostPolicy,
+		runCtx:       ctx,
+		cancel:       cancel,
 		certificates: make(map[acmeCertKey]*tls.Certificate),
 		issuing:      make(map[acmeCertKey]*acmeIssuance),
 		ordering:     make(map[string]chan struct{}),
