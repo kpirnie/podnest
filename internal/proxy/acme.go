@@ -31,6 +31,11 @@ type acmeIssuance struct {
 	err  error
 }
 
+type acmeCachedCertificate struct {
+	cert  *tls.Certificate
+	stale bool
+}
+
 type acmeHTTPToken struct {
 	domain string
 	path   string
@@ -46,7 +51,7 @@ type acmeManager struct {
 	client   *acme.Client
 
 	mu           sync.Mutex
-	certificates map[acmeCertKey]*tls.Certificate
+	certificates map[acmeCertKey]acmeCachedCertificate
 	issuing      map[acmeCertKey]*acmeIssuance
 	ordering     map[string]chan struct{}
 	renewals     map[acmeCertKey]*time.Timer
@@ -65,7 +70,7 @@ func newACMEManager(cacheDir string, hostPolicy func(context.Context, string) er
 		hostPolicy:   hostPolicy,
 		runCtx:       ctx,
 		cancel:       cancel,
-		certificates: make(map[acmeCertKey]*tls.Certificate),
+		certificates: make(map[acmeCertKey]acmeCachedCertificate),
 		issuing:      make(map[acmeCertKey]*acmeIssuance),
 		ordering:     make(map[string]chan struct{}),
 		renewals:     make(map[acmeCertKey]*time.Timer),

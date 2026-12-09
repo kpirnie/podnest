@@ -24,7 +24,7 @@ func (m *acmeManager) refreshCertificate(ctx context.Context, key acmeCertKey, o
 		m.mu.Unlock()
 		return nil, err
 	}
-	if current := m.certificates[key]; current != nil && current != observed {
+	if current := m.certificates[key].cert; current != nil && current != observed {
 		m.mu.Unlock()
 		return current, nil
 	}
@@ -59,7 +59,7 @@ func (m *acmeManager) refreshCertificate(ctx context.Context, key acmeCertKey, o
 		err = m.runCtx.Err()
 	}
 	if err == nil {
-		m.certificates[key] = cert
+		m.certificates[key] = acmeCachedCertificate{cert: cert}
 		m.scheduleRenewalLocked(key, cert)
 		pending.cert = cert
 	}
