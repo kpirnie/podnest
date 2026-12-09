@@ -46,6 +46,7 @@ type acmeManager struct {
 	mu           sync.Mutex
 	certificates map[acmeCertKey]*tls.Certificate
 	issuing      map[acmeCertKey]*acmeIssuance
+	ordering     map[string]chan struct{}
 	renewals     map[acmeCertKey]*time.Timer
 
 	httpMu     sync.RWMutex
@@ -61,6 +62,7 @@ func newACMEManager(cacheDir string, hostPolicy func(context.Context, string) er
 		hostPolicy:   hostPolicy,
 		certificates: make(map[acmeCertKey]*tls.Certificate),
 		issuing:      make(map[acmeCertKey]*acmeIssuance),
+		ordering:     make(map[string]chan struct{}),
 		renewals:     make(map[acmeCertKey]*time.Timer),
 		httpTokens:   make(map[acmeHTTPToken]string),
 		alpnTokens:   make(map[string]*tls.Certificate),
