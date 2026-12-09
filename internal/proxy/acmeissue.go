@@ -20,6 +20,8 @@ import (
 	"golang.org/x/crypto/acme"
 )
 
+var errStaleACMEKey = errors.New("ACME certificate uses a legacy key")
+
 func (m *acmeManager) issueCertificate(ctx context.Context, key acmeCertKey) (*tls.Certificate, error) {
 	if err := m.hostPolicy(ctx, key.domain); err != nil {
 		return nil, err
@@ -236,12 +238,28 @@ func validateACMECertificate(cert *tls.Certificate, key acmeCertKey) error {
 
 	switch privateKey := cert.PrivateKey.(type) {
 	case *rsa.PrivateKey:
-		if !key.rsa || privateKey.N.BitLen() != 4096 || !privateKey.PublicKey.Equal(leaf.PublicKey) {
+		if !key.rsa || !privateKey.PublicKey.Equal(leaf.PublicKey) {
 			return errors.New("ACME certificate does not match the expected RSA 4096 key")
 		}
+		switch privateKey.N.BitLen() {
+		case 2048:
+			cert.Leaf = leaf
+			return errStaleACMEKey
+		case 4096:
+		default:
+			return errors.New("ACME certificate does not use an RSA 4096 key")
+		}
 	case *ecdsa.PrivateKey:
-		if key.rsa || privateKey.Curve != elliptic.P384() || !privateKey.PublicKey.Equal(leaf.PublicKey) {
+		if key.rsa || !privateKey.PublicKey.Equal(leaf.PublicKey) {
 			return errors.New("ACME certificate does not match the expected ECDSA P-384 key")
+		}
+		switch privateKey.Curve {
+		case elliptic.P256():
+			cert.Leaf = leaf
+			return errStaleACMEKey
+		case elliptic.P384():
+		default:
+			return errors.New("ACME certificate does not use an ECDSA P-384 key")
 		}
 	default:
 		return errors.New("unsupported ACME certificate private key")

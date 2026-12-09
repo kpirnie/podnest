@@ -86,3 +86,27 @@ func encodeACMECertificate(cert *tls.Certificate) ([]byte, error) {
 func decodeACMECertificate(data []byte) (tls.Certificate, error) {
 	return tls.X509KeyPair(data, data)
 }
+
+// loadCachedCertificate returns a usable legacy certificate with stale set.
+func (m *acmeManager) loadCachedCertificate(key acmeCertKey) (cert *tls.Certificate, stale bool, err error) {
+	data, err := m.cacheGet(key.cacheName())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read cached ACME certificate: %w", err)
+	}
+
+	cached, err := decodeACMECertificate(data)
+	if err != nil {
+		return nil, false, fmt.Errorf("decode cached ACME certificate: %w", err)
+	}
+	err = validateACMECertificate(&cached, key)
+	if errors.Is(err, errStaleACMEKey) {
+		return &cached, true, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("validate cached ACME certificate: %w", err)
+	}
+	return &cached, false, nil
+}
