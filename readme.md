@@ -395,6 +395,30 @@ podman logs podnest 2>&1 | grep "default admin created"
 
 If you used `podnest init`, log in with the credentials you provided during setup. The `serve` command only auto-seeds the generated admin account above if no admin account exists at startup.
 
+### Verify TLS certificates
+
+After startup certificate warming, run these checks from the PodNest host. Set `domain` to a configured site or admin hostname. If checking remotely, replace `127.0.0.1` with the PodNest origin IP. Connecting directly to the origin lets you inspect PodNest's certificates even when public traffic goes through Cloudflare or another proxy.
+
+```bash
+domain='site.example.com'
+origin='127.0.0.1'
+
+check_tls_cert() (
+    set -o pipefail
+    timeout 15s openssl s_client \
+        -connect "$origin:443" -servername "$domain" \
+        -verify_hostname "$domain" -verify_return_error -tls1_2 \
+        "$@" </dev/null |
+        openssl x509 -noout -issuer -text |
+        grep -E '^issuer=|Public Key Algorithm:|Public-Key:|ASN1 OID:'
+)
+
+check_tls_cert -groups P-384 -cipher ECDHE-ECDSA-AES128-GCM-SHA256
+check_tls_cert -cipher ECDHE-RSA-AES128-GCM-SHA256
+```
+
+Both checks should verify the hostname and show a Let's Encrypt issuer. The first leaf should show `384 bit` and `secp384r1`. The second should show `rsaEncryption` and `4096 bit`. To verify an upgrade, run both checks on an existing domain with its certificate cache left in place.
+
 ---
 
 ## Disaster Recovery
