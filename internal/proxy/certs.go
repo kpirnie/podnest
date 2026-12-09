@@ -5,18 +5,20 @@
 package proxy
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"podnest/internal/logger"
 	"time"
 )
@@ -56,14 +58,20 @@ func (p *Proxy) rpTransportForTarget(t UpstreamTarget) *http.Transport {
 
 // selfSignedCert generates or loads a persistent self-signed cert from the cert directory.
 func selfSignedCert(certDir string) (tls.Certificate, error) {
-	certFile := certDir + "/self-signed.crt"
-	keyFile := certDir + "/self-signed.key"
+	const certName = "self-signed.crt"
+	const keyName = "self-signed.key"
 
-	if _, err := os.Stat(certFile); err == nil {
-		return tls.LoadX509KeyPair(certFile, keyFile)
+	cert, err := tls.LoadX509KeyPair(filepath.Join(certDir, certName), filepath.Join(certDir, keyName))
+	var pathErr *os.PathError
+	if err == nil {
+		if key, ok := cert.PrivateKey.(*rsa.PrivateKey); ok && key.N.BitLen() == 4096 {
+			return cert, nil
+		}
+	} else if errors.As(err, &pathErr) && !errors.Is(err, os.ErrNotExist) {
+		return tls.Certificate{}, err
 	}
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := rsa.GenerateKey(rand.Reader, 4096)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
@@ -82,17 +90,18 @@ func selfSignedCert(certDir string) (tls.Certificate, error) {
 		return tls.Certificate{}, err
 	}
 
-	if err := os.MkdirAll(certDir, 0750); err != nil {
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	cert, err = tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
 		return tls.Certificate{}, err
 	}
-	cf, _ := os.Create(certFile)
-	pem.Encode(cf, &pem.Block{Type: "CERTIFICATE", Bytes: der})
-	cf.Close()
+	if err := writeAtomicCertFile(certDir, keyName, keyPEM); err != nil {
+		return tls.Certificate{}, fmt.Errorf("save self-signed private key: %w", err)
+	}
+	if err := writeAtomicCertFile(certDir, certName, certPEM); err != nil {
+		return tls.Certificate{}, fmt.Errorf("save self-signed certificate: %w", err)
+	}
 
-	kb, _ := x509.MarshalECPrivateKey(key)
-	kf, _ := os.Create(keyFile)
-	pem.Encode(kf, &pem.Block{Type: "EC PRIVATE KEY", Bytes: kb})
-	kf.Close()
-
-	return tls.LoadX509KeyPair(certFile, keyFile)
+	return cert, nil
 }

@@ -23,11 +23,15 @@ func (m *acmeManager) cacheGet(name string) ([]byte, error) {
 }
 
 func (m *acmeManager) cachePut(name string, data []byte) error {
-	if err := os.MkdirAll(m.cacheDir, 0700); err != nil {
+	return writeAtomicCertFile(m.cacheDir, name, data)
+}
+
+func writeAtomicCertFile(dir, name string, data []byte) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 
-	file, err := os.CreateTemp(m.cacheDir, ".acme-*")
+	file, err := os.CreateTemp(dir, ".cert-*")
 	if err != nil {
 		return err
 	}
@@ -39,7 +43,7 @@ func (m *acmeManager) cachePut(name string, data []byte) error {
 		return err
 	}
 
-	return os.Rename(file.Name(), filepath.Join(m.cacheDir, name))
+	return os.Rename(file.Name(), filepath.Join(dir, name))
 }
 
 func (m *acmeManager) cacheDelete(name string) error {
