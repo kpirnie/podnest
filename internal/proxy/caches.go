@@ -5,7 +5,6 @@
 package proxy
 
 import (
-	"crypto/tls"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -182,13 +181,22 @@ func (p *Proxy) WarmRPRoutes() error {
 	return nil
 }
 
-// WarmTLSCache proactively loads certificates for all registered domains into
-// the autocert in-memory cache to prevent disk reads on the first TLS handshake
-// after a restart. Runs in a goroutine so it does not block proxy startup.
+// warmTLSCache loads or issues both certificate types after listeners are bound.
 func (p *Proxy) warmTLSCache() {
+	if !p.listenersReady.Load() {
+		return
+	}
 
-	// warm the TLS cache in a goroutine so it does not block startup
 	go func() {
+		p.adminMu.RLock()
+		adminDomain := p.adminDomain
+		p.adminMu.RUnlock()
+		if adminDomain != "" {
+			if err := p.manager.ensureCertificates(adminDomain); err != nil {
+				logger.Debug("WarmTLSCache: could not pre-load cert for '%s': %v", adminDomain, err)
+			}
+		}
+
 
 		// load the current domain cache snapshot
 		ptr := p.cache.Load()
@@ -196,8 +204,10 @@ func (p *Proxy) warmTLSCache() {
 			return
 		}
 		for domain := range *ptr {
-			hello := &tls.ClientHelloInfo{ServerName: domain}
-			if _, err := p.manager.GetCertificate(hello); err != nil {
+			if domain == adminDomain {
+				continue
+			}
+			if err := p.manager.ensureCertificates(domain); err != nil {
 				// not fatal — cert may not exist yet or may need renewal
 				logger.Debug("WarmTLSCache: could not pre-load cert for '%s': %v", domain, err)
 			}

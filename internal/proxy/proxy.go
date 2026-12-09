@@ -29,7 +29,6 @@ import (
 	"github.com/oschwald/maxminddb-golang"
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/crypto/acme"
-	"golang.org/x/crypto/acme/autocert"
 )
 
 // responseCopyBufferPool reuses the standard reverse proxy copy buffer size.
@@ -147,7 +146,8 @@ type Proxy struct {
 	wafLog            *os.File                                         // WAF-specific log for Fail2Ban and UI streaming
 	siteAccessLogs    sync.Map                                         // int64(siteID) → *os.File for per-site access.log
 	siteWAFLogs       sync.Map                                         // int64(siteID) → *os.File for per-site waf.log
-	manager           *autocert.Manager
+	manager           *acmeManager
+	listenersReady    atomic.Bool
 	httpSrv           *http.Server
 	httpsSrv          *http.Server
 	http3Srv          *http3.Server
@@ -298,11 +298,7 @@ func New(cfg Config) *Proxy {
 	go p.drainAccessLogs()
 
 	// setup the SSL cert manager, or the self signed cert manager if necessary
-	p.manager = &autocert.Manager{
-		Prompt:     autocert.AcceptTOS,
-		HostPolicy: p.hostPolicy,
-		Cache:      autocert.DirCache(cfg.CertDir),
-	}
+	p.manager = newACMEManager(cfg.CertDir, p.hostPolicy)
 	selfCert, err := selfSignedCert(cfg.CertDir)
 	if err != nil {
 		logger.Error("failed to generate self-signed cert: %v", err)
@@ -323,14 +319,14 @@ func New(cfg Config) *Proxy {
 			GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 				cert, err := p.manager.GetCertificate(hello)
 				if err != nil && selfCert.Certificate != nil {
-					logger.Debug("autocert unavailable for %s, using self-signed", hello.ServerName)
+					logger.Debug("ACME certificate unavailable for %s, using self-signed", hello.ServerName)
 					return &selfCert, nil
 				}
 				return cert, err
 			},
 			MinVersion: tls.VersionTLS12,
 			// acme-tls/1 must be advertised or Go rejects Let's Encrypt's
-			// TLS-ALPN-01 validation handshake before autocert can answer it
+			// TLS-ALPN-01 validation handshake before the manager can answer it
 			NextProtos: []string{"h2", "http/1.1", acme.ALPNProto},
 			// LRU session cache reduces full TLS handshakes for returning clients;
 			// 1024 entries covers ~1024 concurrent session tickets in memory
@@ -359,13 +355,26 @@ func New(cfg Config) *Proxy {
 // Start launches HTTP, HTTPS, and HTTP/3 listeners.
 func (p *Proxy) Start() error {
 
-	// fire up the HTTP listener on :80 for ACME challenges
-	go func() {
-		logger.Debug("proxy HTTP listener starting on :80")
-		if err := p.httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Error("proxy HTTP listener: %v", err)
-		}
-	}()
+	tlsListener, err := net.Listen("tcp", p.httpsSrv.Addr)
+	if err != nil {
+		return err
+	}
+	defer tlsListener.Close()
+
+	// bind challenge listeners before starting background issuance
+	httpListener, err := net.Listen("tcp", p.httpSrv.Addr)
+	if err != nil {
+		logger.Error("proxy HTTP listener: %v", err)
+	} else {
+		go func() {
+			logger.Debug("proxy HTTP listener starting on :80")
+			if err := p.httpSrv.Serve(httpListener); err != nil && err != http.ErrServerClosed {
+				logger.Error("proxy HTTP listener: %v", err)
+			}
+		}()
+	}
+	p.listenersReady.Store(true)
+	p.warmTLSCache()
 
 	// fire up the HTTP/3 listener on :443 (UDP) for QUIC support
 	go func() {
@@ -377,11 +386,12 @@ func (p *Proxy) Start() error {
 
 	// fire up the HTTPS listener on :443 for TLS traffic
 	logger.Debug("proxy HTTPS listener starting on :443")
-	return p.httpsSrv.ListenAndServeTLS("", "")
+	return p.httpsSrv.ServeTLS(tlsListener, "", "")
 }
 
 // Shutdown gracefully stops both listeners and closes the access log
 func (p *Proxy) Shutdown(ctx context.Context) {
+	p.manager.stop()
 
 	// shutdown the HTTP, HTTPS, and HTTP/3 servers — errors are logged but not fatal
 	_ = p.httpSrv.Shutdown(ctx)

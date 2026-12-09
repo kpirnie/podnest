@@ -25,8 +25,7 @@ import (
 func (p *Proxy) ObtainCert(domain string) {
 	go func() {
 		logger.Debug("proactively obtaining certificate for domain '%s'", domain)
-		hello := &tls.ClientHelloInfo{ServerName: domain}
-		if _, err := p.manager.GetCertificate(hello); err != nil {
+		if err := p.manager.ensureCertificates(domain); err != nil {
 			logger.Error("failed to obtain certificate for '%s': %v", domain, err)
 			return
 		}

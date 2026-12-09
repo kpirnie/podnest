@@ -272,13 +272,7 @@ func (s *Server) Start() error {
 	// Spamhaus DROP feed — loads from disk on startup, refreshes daily
 	s.goTracked(s.dropUpdater)
 
-	// try to grab a cert
-	if adminDomain != "" {
-		px.ObtainCert(adminDomain)
-	}
-
-	// warm all proxy caches — domain routes, WAF, security rules, trusted proxies,
-	// TLS certs, and backend connections; non-fatal on partial failure
+	// warm proxy caches before serving traffic; TLS warming starts with the listeners
 	if err := px.WarmCaches(false); err != nil {
 		logger.Warn("proxy: cache warm failed: %v", err)
 	}

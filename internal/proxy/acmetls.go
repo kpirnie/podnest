@@ -151,3 +151,28 @@ func normalizeACMEDomain(name string) (string, error) {
 	}
 	return domain, nil
 }
+
+func (m *acmeManager) ensureCertificates(name string) error {
+	domain, err := normalizeACMEDomain(name)
+	if err != nil {
+		return err
+	}
+	if err := m.hostPolicy(m.runCtx, domain); err != nil {
+		return err
+	}
+
+	var result error
+	for _, key := range []acmeCertKey{{domain: domain}, {domain: domain, rsa: true}} {
+		if err := m.runCtx.Err(); err != nil {
+			return errors.Join(result, err)
+		}
+		cached, cacheErr := m.cachedCertificate(key)
+		if acmeCertUsable(cached.cert) && !cached.stale {
+			continue
+		}
+		if _, err := m.refreshCertificate(m.runCtx, key, cached.cert); err != nil {
+			result = errors.Join(result, fmt.Errorf("ensure certificate %q: %w", key.cacheName(), errors.Join(cacheErr, err)))
+		}
+	}
+	return result
+}
