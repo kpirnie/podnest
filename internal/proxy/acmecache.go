@@ -1,0 +1,88 @@
+// PodNest - Self-hosted site management platform
+// Copyright (c) 2026 Kevin Pirnie <iam@kevinpirnie.com>
+// Licensed under the MIT License. See LICENSE file in the project root for full license text.
+
+package proxy
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+func (m *acmeManager) cacheGet(name string) ([]byte, error) {
+	return os.ReadFile(filepath.Join(m.cacheDir, name))
+}
+
+func (m *acmeManager) cachePut(name string, data []byte) error {
+	if err := os.MkdirAll(m.cacheDir, 0700); err != nil {
+		return err
+	}
+
+	file, err := os.CreateTemp(m.cacheDir, ".acme-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+
+	_, writeErr := file.Write(data)
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return err
+	}
+
+	return os.Rename(file.Name(), filepath.Join(m.cacheDir, name))
+}
+
+func (m *acmeManager) cacheDelete(name string) error {
+	err := os.Remove(filepath.Join(m.cacheDir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func encodeACMEPrivateKey(key crypto.PrivateKey) (*pem.Block, error) {
+	switch key := key.(type) {
+	case *ecdsa.PrivateKey:
+		der, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			return nil, err
+		}
+		return &pem.Block{Type: "EC PRIVATE KEY", Bytes: der}, nil
+	case *rsa.PrivateKey:
+		return &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}, nil
+	default:
+		return nil, fmt.Errorf("unsupported ACME private key type %T", key)
+	}
+}
+
+func encodeACMECertificate(cert *tls.Certificate) ([]byte, error) {
+	key, err := encodeACMEPrivateKey(cert.PrivateKey)
+	if err != nil {
+		return nil, err
+	}
+
+	var data bytes.Buffer
+	if err := pem.Encode(&data, key); err != nil {
+		return nil, err
+	}
+	for _, der := range cert.Certificate {
+		if err := pem.Encode(&data, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
+			return nil, err
+		}
+	}
+	return data.Bytes(), nil
+}
+
+func decodeACMECertificate(data []byte) (tls.Certificate, error) {
+	return tls.X509KeyPair(data, data)
+}
