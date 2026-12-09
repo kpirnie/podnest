@@ -56,8 +56,9 @@ type acmeManager struct {
 	ordering     map[string]chan struct{}
 	renewals     map[acmeCertKey]*time.Timer
 
-	httpMu     sync.RWMutex
-	httpTokens map[acmeHTTPToken]string
+	httpMu      sync.RWMutex
+	httpEnabled bool
+	httpTokens  map[acmeHTTPToken]string
 
 	alpnMu     sync.RWMutex
 	alpnTokens map[string]*tls.Certificate

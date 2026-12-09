@@ -133,12 +133,17 @@ func (m *acmeManager) completeACMEOrder(ctx context.Context, client *acme.Client
 		}
 
 		var alpn, http *acme.Challenge
+		m.httpMu.RLock()
+		httpEnabled := m.httpEnabled
+		m.httpMu.RUnlock()
 		for _, challenge := range auth.Challenges {
 			switch challenge.Type {
 			case "tls-alpn-01":
 				alpn = challenge
 			case "http-01":
-				http = challenge
+				if httpEnabled {
+					http = challenge
+				}
 			}
 		}
 		challenge := http
