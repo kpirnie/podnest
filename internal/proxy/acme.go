@@ -1,0 +1,68 @@
+// PodNest - Self-hosted site management platform
+// Copyright (c) 2026 Kevin Pirnie <iam@kevinpirnie.com>
+// Licensed under the MIT License. See LICENSE file in the project root for full license text.
+
+package proxy
+
+import (
+	"context"
+	"crypto/tls"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/acme"
+)
+
+type acmeCertKey struct {
+	domain string
+	rsa    bool
+}
+
+func (k acmeCertKey) cacheName() string {
+	if k.rsa {
+		return k.domain + "+rsa"
+	}
+	return k.domain
+}
+
+type acmeIssuance struct {
+	done chan struct{}
+	cert *tls.Certificate
+	err  error
+}
+
+type acmeHTTPToken struct {
+	domain string
+	path   string
+}
+
+type acmeManager struct {
+	cacheDir   string
+	hostPolicy func(context.Context, string) error
+
+	clientMu sync.Mutex
+	client   *acme.Client
+
+	mu           sync.Mutex
+	certificates map[acmeCertKey]*tls.Certificate
+	issuing      map[acmeCertKey]*acmeIssuance
+	renewals     map[acmeCertKey]*time.Timer
+
+	httpMu     sync.RWMutex
+	httpTokens map[acmeHTTPToken]string
+
+	alpnMu     sync.RWMutex
+	alpnTokens map[string]*tls.Certificate
+}
+
+func newACMEManager(cacheDir string, hostPolicy func(context.Context, string) error) *acmeManager {
+	return &acmeManager{
+		cacheDir:     cacheDir,
+		hostPolicy:   hostPolicy,
+		certificates: make(map[acmeCertKey]*tls.Certificate),
+		issuing:      make(map[acmeCertKey]*acmeIssuance),
+		renewals:     make(map[acmeCertKey]*time.Timer),
+		httpTokens:   make(map[acmeHTTPToken]string),
+		alpnTokens:   make(map[string]*tls.Certificate),
+	}
+}
