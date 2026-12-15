@@ -166,7 +166,7 @@ func runInstall(recoverData func(*user.User, int, string) error) error {
 	if err := os.WriteFile("/etc/sysctl.d/99-podnest.conf", []byte("net.ipv4.ip_unprivileged_port_start=80\n"), 0o644); err != nil {
 		return err
 	}
-	if err := run("sysctl", "--system"); err != nil {
+	if err := run("sysctl", "-p", "/etc/sysctl.d/99-podnest.conf"); err != nil {
 		return err
 	}
 
