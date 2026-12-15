@@ -5,7 +5,7 @@
 "use strict";
 
 import { api } from '../api.js';
-import { escapeHtml, fmtBytes } from '../helpers.js';
+import { emptyState, escapeHtml, fmtBytes } from '../helpers.js';
 import { showCreateSiteModal } from '../modals/create-site.js';
 import { toast } from '../toast.js';
 import { openNodeLink } from './nodes.js';
