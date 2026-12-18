@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ var recreateCmd = &cobra.Command{
 var recreateAll bool
 var recreateWaitReady bool
 var recreateCleanup bool
+var recreateRefreshGlobals bool
 
 // add the 'recreate' command and its flags to the root command
 func init() {
@@ -40,6 +42,9 @@ func init() {
 	recreateCmd.Flags().BoolVar(&recreateWaitReady, "wait-ready", false, "Wait for site startup without recreating any sites")
 	recreateCmd.Flags().BoolVar(&recreateCleanup, "cleanup", false, "Remove disposable PodNest leftovers after a successful recreation")
 	_ = recreateCmd.Flags().MarkHidden("cleanup")
+	recreateCmd.Flags().BoolVar(&recreateRefreshGlobals, "refresh-globals", false, "Refresh and verify global services during upgrade")
+	_ = recreateCmd.Flags().MarkHidden("refresh-globals")
+	recreateCmd.MarkFlagsMutuallyExclusive("wait-ready", "refresh-globals")
 	recreateCmd.MarkFlagsMutuallyExclusive("wait-ready", "cleanup")
 	recreateCmd.MarkFlagsMutuallyExclusive("all", "wait-ready")
 }
@@ -50,6 +55,9 @@ func init() {
 func runRecreate(cmd *cobra.Command, args []string) error {
 
 	// only the full sweep exists today — refuse a bare call rather than guess
+	if recreateRefreshGlobals && !recreateAll {
+		return fmt.Errorf("--refresh-globals requires --all")
+	}
 	if recreateCleanup && !recreateAll {
 		return fmt.Errorf("--cleanup requires --all")
 	}
@@ -74,8 +82,15 @@ func runRecreate(cmd *cobra.Command, args []string) error {
 	}
 
 	endpoint := "http://podnest/recreate"
+	query := url.Values{}
 	if recreateCleanup {
-		endpoint += "?cleanup=true"
+		query.Set("cleanup", "true")
+	}
+	if recreateRefreshGlobals {
+		query.Set("refresh-globals", "true")
+	}
+	if len(query) != 0 {
+		endpoint += "?" + query.Encode()
 	}
 	req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, endpoint, nil)
 	if err != nil {

@@ -5,15 +5,22 @@
 package server
 
 import (
+	"bufio"
 	"context"
+	"fmt"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"podnest/internal/apiutil"
 	"podnest/internal/db"
 	"podnest/internal/handlers/sites"
 	"podnest/internal/logger"
+	"podnest/internal/models"
 	"podnest/internal/modules"
+	"podnest/internal/sftp"
 )
 
 func (s *Server) siteHandler() *sites.Handler {
@@ -98,6 +105,13 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 		apiutil.ErrorMsg(w, http.StatusServiceUnavailable, "PodNest stopped during site recreation")
 		return
 	}
+	if !failed && r.URL.Query().Get("refresh-globals") == "true" {
+		if err := s.refreshGlobalImages(); err != nil {
+			logger.Error("upgrade globals: %v", err)
+			apiutil.ErrorMsg(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+	}
 	if !failed && r.URL.Query().Get("cleanup") == "true" {
 		ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 		defer cancel()
@@ -108,4 +122,44 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	apiutil.JSON(w, http.StatusOK, results)
+}
+
+func (s *Server) refreshGlobalImages() error {
+	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+	defer cancel()
+	sftpImage, err := s.podman.LocalImageID(ctx, models.ImgSFTP)
+	if err != nil {
+		return err
+	}
+	fail2banImage, err := s.podman.LocalImageID(ctx, models.ImgFail2Ban)
+	if err != nil {
+		return err
+	}
+	if err := s.sftp.RefreshImage(ctx, sftpImage); err != nil {
+		return fmt.Errorf("refresh SFTP: %w", err)
+	}
+	if err := s.fail2ban.RefreshImage(ctx, fail2banImage); err != nil {
+		return fmt.Errorf("refresh Fail2Ban: %w", err)
+	}
+
+	address := net.JoinHostPort(s.cfg.HostGateway, strconv.Itoa(sftp.GlobalPort))
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		dialer := net.Dialer{Timeout: time.Second}
+		conn, err := dialer.DialContext(ctx, "tcp", address)
+		if err == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+			banner, err := bufio.NewReaderSize(conn, 256).ReadSlice('\n')
+			conn.Close()
+			if err == nil && strings.HasPrefix(string(banner), "SSH-2.0-") {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("SFTP did not present an SSH banner: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }

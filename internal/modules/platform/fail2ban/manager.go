@@ -5,8 +5,12 @@
 package fail2ban
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
+	"sync"
+	"time"
 
 	"podnest/internal/logger"
 	"podnest/internal/models"
@@ -23,6 +27,7 @@ type Manager struct {
 	client      *podman.Client
 	appPath     string
 	hostAppPath string
+	mu          sync.Mutex
 }
 
 // New returns a Fail2Ban manager bound to the given podman client and app paths
@@ -45,6 +50,8 @@ func (m *Manager) SetHostAppPath(p string) {
 // Ensure makes sure the global Fail2Ban container exists and is running.
 // If the container exists but is stopped or crashed, it attempts to start it.
 func (m *Manager) Ensure(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	// if already running nothing to do
 	running, err := m.client.ContainerIsRunning(ctx, GlobalContainerName)
@@ -92,9 +99,13 @@ func (m *Manager) create(ctx context.Context) error {
 
 	// create the container — host network mode is required so Fail2Ban can
 	// manipulate iptables rules on the host network stack
-	_, err := m.client.CreateContainer(ctx, podman.ContainerSpec{
+	return m.startNew(ctx, models.ImgFail2Ban, false)
+}
+
+func (m *Manager) containerSpec(image string) podman.ContainerSpec {
+	return podman.ContainerSpec{
 		Name:  GlobalContainerName,
-		Image: models.ImgFail2Ban,
+		Image: image,
 		NetNS: podman.NetworkNamespace{NSMode: "host"},
 		Mounts: []podman.Mount{
 			// proxy access log — written by podnest, watched by fail2ban
@@ -110,18 +121,81 @@ func (m *Manager) create(ctx context.Context) error {
 		CapDrop: []string{"ALL"},
 		CapAdd:  []string{"NET_ADMIN", "NET_RAW"},
 		SecOpts: []string{"no-new-privileges:true"},
-	})
+		Labels:  map[string]string{"app.podnest.fail2ban-config": "1"},
+	}
+}
+
+func (m *Manager) startNew(ctx context.Context, image string, onlyNew bool) error {
+	create := m.client.CreateContainer
+	if onlyNew {
+		create = m.client.CreateNewContainer
+	}
+	id, err := create(ctx, m.containerSpec(image))
 	if err != nil {
 		logger.Error("fail2ban: failed to create container: %v", err)
 		return err
 	}
 
 	// start the container after creation
-	if err := m.client.StartContainer(ctx, GlobalContainerName); err != nil {
+	if err := m.client.StartContainer(ctx, id); err != nil {
 		logger.Error("fail2ban: failed to start container: %v", err)
 		return err
 	}
 
 	logger.Debug("fail2ban: global container started")
 	return nil
+}
+
+// RefreshImage reconciles the global service and verifies its protection is active.
+func (m *Manager) RefreshImage(ctx context.Context, image string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := os.MkdirAll(m.appPath+"/fail2ban", 0750); err != nil {
+		return err
+	}
+	spec := m.containerSpec(image)
+	id, replace, err := m.client.GlobalReplacement(ctx, spec)
+	if err != nil {
+		return err
+	}
+	if replace {
+		if err := m.client.RemoveContainer(ctx, id); err != nil {
+			return err
+		}
+	}
+	if replace || id == "" {
+		if err := m.startNew(ctx, image, true); err != nil {
+			return err
+		}
+	} else {
+		running, err := m.client.ContainerIsRunning(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !running {
+			if err := m.client.StartContainer(ctx, id); err != nil {
+				return err
+			}
+		}
+	}
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		ready := true
+		for _, jail := range []string{"alpine-sshd", "alpine-sshd-ddos", "podnest-proxy"} {
+			res, err := m.client.ExecCapture(ctx, GlobalContainerName, "", []string{"fail2ban-client", "status", jail})
+			if err != nil || res.ExitCode != 0 || !bytes.Contains(res.Stdout, []byte("Status for the jail: "+jail)) {
+				ready = false
+				break
+			}
+		}
+		if ready {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("Fail2Ban jails did not become ready: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }

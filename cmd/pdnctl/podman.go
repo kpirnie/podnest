@@ -96,7 +96,7 @@ func init() {
 
 // runPullImages pulls a fresh copy of every tagged image on the host, reporting
 // failures per image rather than aborting the whole run
-func runPullImages() error {
+func runPullImages(required ...string) error {
 	s, err := loadState()
 	if err != nil {
 		return err
@@ -109,7 +109,7 @@ func runPullImages() error {
 
 	seen := map[string]bool{}
 	failed := 0
-	for _, ref := range strings.Split(strings.TrimSpace(out), "\n") {
+	for _, ref := range append(required, strings.Split(strings.TrimSpace(out), "\n")...) {
 		ref = strings.TrimSpace(ref)
 		// dangling layers carry no usable tag, so a pull of one can only fail
 		if ref == "" || strings.Contains(ref, "<none>") || seen[ref] {

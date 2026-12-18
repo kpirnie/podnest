@@ -580,10 +580,20 @@ func (m *Manager) RegeneratePassword(ctx context.Context, siteID int64, siteName
 
 // create initialises config files and starts the global SFTP container
 func (m *Manager) create(ctx context.Context) error {
+	if err := m.prepareMounts(); err != nil {
+		return err
+	}
+	if err := m.client.PullImage(ctx, models.ImgSFTP); err != nil {
+		return fmt.Errorf("pull SFTP image: %w", err)
+	}
+	return m.startNew(ctx, models.ImgSFTP, false)
+}
+
+func (m *Manager) prepareMounts() error {
 	base := m.appPath + "/sftp"
 
 	// ensure the required directory structure exists before creating the container
-	for _, d := range []string{base + "/keys", base + "/etc-ssh/sshd_config.d"} {
+	for _, d := range []string{base + "/keys", base + "/etc-ssh/sshd_config.d", base + "/logs"} {
 		if err := os.MkdirAll(d, 0750); err != nil {
 			logger.Error("failed to create SFTP directory %s: %v", d, err)
 			return err
@@ -611,17 +621,14 @@ func (m *Manager) create(ctx context.Context) error {
 		logger.Debug("created SFTP log file at %s", logFile)
 	}
 
-	// pull the SFTP image before creating the container
-	if err := m.client.PullImage(ctx, models.ImgSFTP); err != nil {
-		logger.Error("failed to pull SFTP image: %v", err)
-		return err
-	}
+	return nil
+}
 
-	// create the global SFTP container with a single mount covering all sites
+func (m *Manager) containerSpec(image string) podman.ContainerSpec {
 	hostBase := m.hostAppPath + "/sftp"
-	_, err := m.client.CreateContainer(ctx, podman.ContainerSpec{
+	return podman.ContainerSpec{
 		Name:  GlobalContainerName,
-		Image: models.ImgSFTP,
+		Image: image,
 		NetNS: podman.NetworkNamespace{NSMode: "host"},
 		Mounts: []podman.Mount{
 			{Type: "bind", Source: m.hostAppPath + "/sites", Destination: "/home", Options: []string{"rw", "z"}},
@@ -634,14 +641,22 @@ func (m *Manager) create(ctx context.Context) error {
 		CapAdd:  []string{"CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER", "AUDIT_WRITE", "NET_BIND_SERVICE", "SYS_CHROOT"},
 		SecOpts: []string{"no-new-privileges:true"},
 		Labels:  map[string]string{capsLabel: capsRev},
-	})
+	}
+}
+
+func (m *Manager) startNew(ctx context.Context, image string, onlyNew bool) error {
+	create := m.client.CreateContainer
+	if onlyNew {
+		create = m.client.CreateNewContainer
+	}
+	id, err := create(ctx, m.containerSpec(image))
 	if err != nil {
 		logger.Error("failed to create global SFTP container: %v", err)
 		return err
 	}
 
 	// start the container after creation
-	if err := m.client.StartContainer(ctx, GlobalContainerName); err != nil {
+	if err := m.client.StartContainer(ctx, id); err != nil {
 		logger.Error("failed to start global SFTP container: %v", err)
 		return err
 	}
@@ -755,4 +770,42 @@ func (m *Manager) reconcileUsersConf() error {
 
 	logger.Debug("users.conf reconciled with %d users", len(creds))
 	return nil
+}
+
+// RefreshImage reconciles the global server with the image selected for this upgrade.
+func (m *Manager) RefreshImage(ctx context.Context, image string) error {
+	m.usersMu.Lock()
+	defer m.usersMu.Unlock()
+	if err := m.reconcileUsersConf(); err != nil {
+		return err
+	}
+	if err := m.prepareMounts(); err != nil {
+		return err
+	}
+	spec := m.containerSpec(image)
+	id, replace, err := m.client.GlobalReplacement(ctx, spec)
+	if err != nil {
+		return err
+	}
+	if replace {
+		if err := m.client.RemoveContainer(ctx, id); err != nil {
+			return err
+		}
+	}
+	if replace || id == "" {
+		if err := m.startNew(ctx, image, true); err != nil {
+			return err
+		}
+	} else {
+		running, err := m.client.ContainerIsRunning(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !running {
+			if err := m.client.StartContainer(ctx, id); err != nil {
+				return err
+			}
+		}
+	}
+	return m.finishStart(ctx)
 }

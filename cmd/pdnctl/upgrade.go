@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"podnest/internal/models"
+
 	"github.com/spf13/cobra"
 )
 
@@ -77,13 +79,13 @@ func runUpgrade() error {
 	); err != nil {
 		return fmt.Errorf("PodNest is not ready to recreate sites: %w", err)
 	}
-	if err := runPullImages(); err != nil {
+	if err := runPullImages(models.ImgSFTP, models.ImgFail2Ban); err != nil {
 		return err
 	}
 
 	fmt.Println(">>> Recreating site pods")
 	if err := userRun(s.User, s.UID, "podman", "exec", "podnest",
-		"podnest", "recreate", "--all", "--cleanup", "--app-path", "/opt/podnest",
+		"podnest", "recreate", "--all", "--refresh-globals", "--cleanup", "--app-path", "/opt/podnest",
 	); err != nil {
 		return fmt.Errorf("site recreate failed: %w", err)
 	}

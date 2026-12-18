@@ -365,6 +365,11 @@ func (c *Client) CreateContainer(ctx context.Context, spec ContainerSpec) (strin
 		return "", err
 	}
 
+	return c.CreateNewContainer(ctx, spec)
+}
+
+// CreateNewContainer creates a container and leaves any conflicting name in place.
+func (c *Client) CreateNewContainer(ctx context.Context, spec ContainerSpec) (string, error) {
 	// hold the response from the container creation endpoint, which will contain the new container's ID
 	var resp ContainerCreateResponse
 
