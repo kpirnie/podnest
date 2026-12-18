@@ -5,13 +5,9 @@
 package server
 
 import (
-	"bufio"
 	"context"
 	"fmt"
-	"net"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"podnest/internal/apiutil"
@@ -20,7 +16,6 @@ import (
 	"podnest/internal/logger"
 	"podnest/internal/models"
 	"podnest/internal/modules"
-	"podnest/internal/sftp"
 )
 
 func (s *Server) siteHandler() *sites.Handler {
@@ -125,6 +120,8 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) refreshGlobalImages() error {
+	s.globalServicesMu.Lock()
+	defer s.globalServicesMu.Unlock()
 	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
 	defer cancel()
 	sftpImage, err := s.podman.LocalImageID(ctx, models.ImgSFTP)
@@ -141,25 +138,5 @@ func (s *Server) refreshGlobalImages() error {
 	if err := s.fail2ban.RefreshImage(ctx, fail2banImage); err != nil {
 		return fmt.Errorf("refresh Fail2Ban: %w", err)
 	}
-
-	address := net.JoinHostPort(s.cfg.HostGateway, strconv.Itoa(sftp.GlobalPort))
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		dialer := net.Dialer{Timeout: time.Second}
-		conn, err := dialer.DialContext(ctx, "tcp", address)
-		if err == nil {
-			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-			banner, err := bufio.NewReaderSize(conn, 256).ReadSlice('\n')
-			conn.Close()
-			if err == nil && strings.HasPrefix(string(banner), "SSH-2.0-") {
-				return nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("SFTP did not present an SSH banner: %w", ctx.Err())
-		case <-ticker.C:
-		}
-	}
+	return waitForSFTP(ctx, s.cfg.HostGateway)
 }

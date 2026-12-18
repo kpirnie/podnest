@@ -145,8 +145,8 @@ func (m *Manager) Ensure(ctx context.Context) error {
 			return err
 		}
 		logger.Debug("global SFTP container already running")
-		if m.importAsserted.CompareAndSwap(false, true) {
-			m.assertImportDirs(ctx)
+		if !m.importAsserted.Load() {
+			return m.ensureImportDirs(ctx)
 		}
 		return nil
 	}
@@ -188,9 +188,8 @@ func (m *Manager) finishStart(ctx context.Context) error {
 	if err := m.waitForAccounts(ctx); err != nil {
 		return err
 	}
-	m.importAsserted.Store(true)
-	m.assertImportDirs(ctx)
-	return nil
+	m.importAsserted.Store(false)
+	return m.ensureImportDirs(ctx)
 }
 
 // waitForAccounts waits until the Debian entrypoint has finished provisioning accounts.
@@ -266,39 +265,43 @@ func siteDirModeCmd(path string, uid int, apiVersion string) []string {
 	return chmod
 }
 
-// assertImportDirs re-applies backupsCmds for every site with SFTP credentials
+// ensureImportDirs re-applies backupsCmds for every site with SFTP credentials
 // so existing sites get a writable import drop dir
-func (m *Manager) assertImportDirs(ctx context.Context) {
+func (m *Manager) ensureImportDirs(ctx context.Context) error {
 	if m.db == nil {
-		return
+		return nil
 	}
-
 	api, err := m.accountAPI(ctx)
 	if err != nil {
-		logger.Warn("SFTP: inspect for import directories: %v", err)
-		return
+		return err
 	}
 	if !api.Running {
-		return
+		return fmt.Errorf("SFTP stopped before import directories were ready")
 	}
-
 	creds, err := db.ListSFTPCreds(m.db)
 	if err != nil {
-		logger.Error("SFTP: list creds for import dirs: %v", err)
-		return
+		return err
 	}
-
+	var failures error
 	for _, c := range creds {
-		// skip credentials whose site has no backups dir yet
+		if ctx.Err() != nil {
+			return errors.Join(failures, ctx.Err())
+		}
 		if _, err := os.Stat(m.appPath + "/sites/" + c.Username + "/backups"); err != nil {
+			if !os.IsNotExist(err) {
+				failures = errors.Join(failures, err)
+			}
 			continue
 		}
 		for _, cmd := range backupsCmds(c.Username, c.UID, api.Version) {
 			if err := m.execAt(ctx, api.ID, cmd); err != nil {
-				logger.Warn("SFTP: import dir exec %v: %v", cmd, err)
+				failures = errors.Join(failures, fmt.Errorf("site %s import directory: %w", c.Username, err))
+				break
 			}
 		}
 	}
+	m.importAsserted.Store(failures == nil)
+	return failures
 }
 
 // setPassword sets a user's password inside the running SFTP container, piping
@@ -763,8 +766,34 @@ func (m *Manager) reconcileUsersConf() error {
 		fmt.Fprintf(&b, "%s:%s:%d\n", c.Username, c.Password, c.UID)
 	}
 
-	if err := os.WriteFile(m.appPath+"/sftp/users.conf", []byte(b.String()), 0600); err != nil {
-		logger.Error("failed to rewrite users.conf: %v", err)
+	path := m.appPath + "/sftp/users.conf"
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var previous []byte
+	if info != nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("SFTP manifest must be a regular file")
+		}
+		if info.Mode().Perm() != 0600 {
+			if err := os.Chmod(path, 0600); err != nil {
+				return err
+			}
+		}
+		previous, err = os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if string(previous) == b.String() {
+			return nil
+		}
+	}
+	// Rewrite in place because the container binds this inode.
+	if err := os.WriteFile(path, []byte(b.String()), 0600); err != nil {
+		if info != nil {
+			return errors.Join(err, os.WriteFile(path, previous, 0600))
+		}
 		return err
 	}
 

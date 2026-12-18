@@ -59,8 +59,7 @@ func (m *Manager) Ensure(ctx context.Context) error {
 		return err
 	}
 	if running {
-		logger.Debug("fail2ban: global container already running")
-		return nil
+		return m.waitForJails(ctx)
 	}
 
 	// container exists but is not running — try to start it before recreating
@@ -74,12 +73,14 @@ func (m *Manager) Ensure(ctx context.Context) error {
 			logger.Error("fail2ban: restart failed: %v", err)
 			return err
 		}
-		logger.Debug("fail2ban: global container restarted")
-		return nil
+		return m.waitForJails(ctx)
 	}
 
 	logger.Debug("fail2ban: container does not exist, creating it...")
-	return m.create(ctx)
+	if err := m.create(ctx); err != nil {
+		return err
+	}
+	return m.waitForJails(ctx)
 }
 
 // create pulls the image and starts the global Fail2Ban container
@@ -178,6 +179,12 @@ func (m *Manager) RefreshImage(ctx context.Context, image string) error {
 			}
 		}
 	}
+	return m.waitForJails(ctx)
+}
+
+func (m *Manager) waitForJails(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {

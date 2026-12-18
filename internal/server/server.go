@@ -85,6 +85,7 @@ type Server struct {
 	drStatusMu sync.Mutex
 	drChanged chan struct{}
 
+	globalServicesMu sync.Mutex
 	controlLock      atomic.Pointer[os.File]
 	panelReady       atomic.Bool
 	siteStartupReady atomic.Bool
@@ -177,7 +178,7 @@ func (s *Server) Start() error {
 	}
 
 	// start background goroutine that retries until both global containers are running
-	s.goTracked(s.ensureGlobalContainers)
+	s.startGlobalMonitor()
 
 	// Correct site permissions before restoring pods that need their database files.
 	// Start the status checker after restore so it cannot mark restorable sites stopped.
@@ -282,44 +283,6 @@ func (s *Server) Start() error {
 	s.panelReady.Store(true)
 	logger.Debug("PodNest server is started")
 	return s.http.ListenAndServe()
-}
-
-// ensureGlobalContainers retries SFTP and Fail2Ban Ensure until both are running.
-// It backs off to a 30-second tick after the first attempt so startup failures
-// do not spin — it stops once both report running.
-func (s *Server) ensureGlobalContainers() {
-	ctx := s.ctx
-
-	attempt := func() (sftpOK, f2bOK bool) {
-		if err := s.sftp.Ensure(ctx); err != nil {
-			logger.Error("ensureGlobalContainers: SFTP: %v", err)
-		} else {
-			sftpOK = true
-		}
-		if err := s.fail2ban.Ensure(ctx); err != nil {
-			logger.Error("ensureGlobalContainers: fail2ban: %v", err)
-		} else {
-			f2bOK = true
-		}
-		return
-	}
-
-	// first attempt immediately
-	sftpOK, f2bOK := attempt()
-	if sftpOK && f2bOK {
-		return
-	}
-
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-
-	for s.tick(ticker) {
-		sftpOK, f2bOK = attempt()
-		if sftpOK && f2bOK {
-			logger.Debug("ensureGlobalContainers: both global containers confirmed running")
-			return
-		}
-	}
 }
 
 // notify loads all users and notification configs from the database and dispatches
