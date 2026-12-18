@@ -116,7 +116,6 @@ func updatePanel() error {
 		return err
 	}
 	userRun(s.User, s.UID, "systemctl", "--user", "status", "podnest.service", "--no-pager")
-	userRun(s.User, s.UID, "podman", "image", "prune", "-f")
 
 	// persist a channel switch so the next bare update tracks the new channel
 	if ver != s.Version {

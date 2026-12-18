@@ -1119,19 +1119,15 @@ func (h *Handler) apiSiteRecreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// define a struct to capture the expected JSON payload for site recreation, including options for WordPress installation and image pruning
+	// Legacy clients may send a prune field, which is ignored.
 	var recreateReq struct {
 		InstallWordPress *bool `json:"install_wordpress"`
-		Prune            bool  `json:"prune"`
 	}
 	json.NewDecoder(r.Body).Decode(&recreateReq) //nolint — body is optional
 
 	// rebuild the pod, mapping a bad site path to a client error and a pod
 	// that never came up to its own message
-	// Older clients send prune on every recreate. Keep the recreate available
-	// to site managers and restrict host-wide pruning to administrators.
-	prune := recreateReq.Prune && auth.UserFromContext(r.Context()).Role == models.RoleAdmin
-	status, err := h.RecreateSite(context.Background(), site.ID, recreateReq.InstallWordPress, prune)
+	status, err := h.RecreateSite(context.Background(), site.ID, recreateReq.InstallWordPress)
 	switch {
 	case errors.Is(err, fileutil.ErrPathEscape):
 		apiutil.Error(w, http.StatusBadRequest, err)
@@ -1147,7 +1143,7 @@ func (h *Handler) apiSiteRecreate(w http.ResponseWriter, r *http.Request) {
 }
 
 // RecreateSite rebuilds a site while holding the panel's site claim.
-func (h *Handler) RecreateSite(ctx context.Context, siteID int64, installWordPress *bool, prune bool) (string, error) {
+func (h *Handler) RecreateSite(ctx context.Context, siteID int64, installWordPress *bool) (string, error) {
 	claim, site, err := h.claimMutableSite(ctx, siteID, backup.ClaimRecreate)
 	if err != nil {
 		return "", err
@@ -1157,7 +1153,7 @@ func (h *Handler) RecreateSite(ctx context.Context, siteID int64, installWordPre
 	if !modules.TypeModule(site.SiteType).HasPod() {
 		return "", fmt.Errorf("site %s has no pod", site.Name)
 	}
-	status, err := h.recreateSite(ctx, site, installWordPress, prune)
+	status, err := h.recreateSite(ctx, site, installWordPress)
 	if err == nil {
 		h.Proxy.PurgeRespCache(siteID)
 	}
@@ -1169,11 +1165,11 @@ func (h *Handler) RecreateRecoveredSite(ctx context.Context, site *models.Site) 
 	if !h.Backup.IsDRSiteRestoring(site.ID) {
 		return fmt.Errorf("site recovery does not own the claim")
 	}
-	_, err := h.recreateSite(ctx, site, nil, false)
+	_, err := h.recreateSite(ctx, site, nil)
 	return err
 }
 
-func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWordPress *bool, prune bool) (string, error) {
+func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWordPress *bool) (string, error) {
 
 	// a stopped site is rebuilt and confirmed healthy, then stopped again —
 	// refreshing its containers must not bring it back online
@@ -1375,13 +1371,6 @@ func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWo
 	}
 	if err := db.UpdateSiteStatus(h.DB, site.ID, status); err != nil {
 		return "", fmt.Errorf("save site %s status after rebuild: %w", site.Name, err)
-	}
-
-	// Prune dangling images only after the requested rebuild completes.
-	if prune {
-		if _, err := h.Podman.PruneImages(bgCtx); err != nil {
-			logger.Warn("recreate: image prune failed for site %s: %v", site.Name, err)
-		}
 	}
 
 	return models.SiteStatusMap[status], nil
@@ -1635,8 +1624,7 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 	apiutil.JSON(w, http.StatusOK, site)
 }
 
-// apiPruneImages removes dangling images from the host store — the cleanup
-// step run after a bulk recreate so superseded image layers don't accumulate.
+// apiPruneImages removes dangling images at an administrator's request.
 func (h *Handler) apiPruneImages(w http.ResponseWriter, r *http.Request) {
 
 	// run the prune against a bounded background context so a client

@@ -153,7 +153,7 @@ Once running, the UI is available at: `http://your-host:9000`
 | `pdnctl update` | Self-update the `pdnctl` binary, then pull the newest image on the current channel and restart |
 | `pdnctl update --version <latest\|rc\|beta\|vX.Y.Z>` | Switch channels or pin to a specific release — future updates retain the selected tag |
 | `pdnctl pull-images` | Pull updated versions of every image already on the host |
-| `pdnctl upgrade` | Verify `~/.pn.env` and ensure the service unit loads it, run `update`, pull all images, recreate every site pod on the fresh images, then prune stopped standalone containers and unused images |
+| `pdnctl upgrade` | Verify `~/.pn.env` and ensure the service unit loads it, run `update`, pull all images, recreate every site pod on the fresh images, then clean up any exited PodNest scanner container with the disposable label |
 | `pdnctl start` / `pdnctl stop` / `pdnctl restart` | Control the PodNest service |
 | `pdnctl status` | Show the install summary and service status |
 | `pdnctl images` | Show the current Podman images |
@@ -164,6 +164,8 @@ Once running, the UI is available at: `http://your-host:9000`
 | `pdnctl uninstall --purge` | Remove PodNest, the dedicated user, and all site data |
 
 All `pdnctl` commands must be run as root.
+
+Install the current `pdnctl` binary before running `upgrade` from a release that still prunes the shared container and image store. The running command keeps its original cleanup behavior after it replaces the executable on disk.
 
 `pdnctl update` upgrades itself before touching the service — it pulls the newest `pdnctl` release binary from GitHub and swaps it into place, skipping the download when the running binary is already current. `bootstrap.sh` is only needed for the very first install.
 

@@ -4,9 +4,8 @@
 
 package main
 
-// This file defines the upgrade subcommand — runs update, re-pulls every image,
-// recreates every site pod on the fresh images, then prunes stopped standalone
-// containers and unused images.
+// This file defines the upgrade subcommand — updates the panel, refreshes
+// images, and recreates site pods.
 import (
 	"fmt"
 	"os/user"
@@ -17,10 +16,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// upgradeCmd updates PodNest, refreshes every image and site pod, then cleans up
+// upgradeCmd updates PodNest and refreshes every image and site pod.
 var upgradeCmd = &cobra.Command{
 	Use:   "upgrade",
-	Short: "Update PodNest, pull all images, recreate every site pod, and prune leftovers",
+	Short: "Update PodNest, pull all images, recreate every site pod, and clean up disposable scanner containers",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runUpgrade()
 	},
@@ -31,8 +30,8 @@ func init() {
 	rootCmd.AddCommand(upgradeCmd)
 }
 
-// runUpgrade chains update, pull-images, the site recreate, and the prune —
-// any failure stops the run before the prune so nothing still needed is removed
+// runUpgrade chains update, pull-images and site recreation. The panel
+// cleans up disposable containers after a successful recreation.
 func runUpgrade() error {
 	s, err := loadState()
 	if err != nil {
@@ -84,31 +83,12 @@ func runUpgrade() error {
 
 	fmt.Println(">>> Recreating site pods")
 	if err := userRun(s.User, s.UID, "podman", "exec", "podnest",
-		"podnest", "recreate", "--all", "--app-path", "/opt/podnest",
+		"podnest", "recreate", "--all", "--cleanup", "--app-path", "/opt/podnest",
 	); err != nil {
 		return fmt.Errorf("site recreate failed: %w", err)
 	}
 
-	// stopped containers outside a pod only — a stopped site's pod containers
-	// must survive or that site can no longer be started
-	fmt.Println(">>> Pruning stopped containers")
-	out, err := userOut(s.User, s.UID, "podman", "ps", "-a", "--filter", "status=exited", "--format", "{{.Names}} {{.PodName}}")
-	if err != nil {
-		return err
-	}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) != 1 {
-			continue
-		}
-		if err := userRun(s.User, s.UID, "podman", "rm", f[0]); err != nil {
-			fmt.Printf("WARNING: could not remove container %s: %v\n", f[0], err)
-		}
-	}
-
-	// images still referenced by any container, running or stopped, are kept
-	fmt.Println(">>> Pruning unused images")
-	return userRun(s.User, s.UID, "podman", "image", "prune", "-a", "-f")
+	return nil
 }
 
 // waitForContainer polls until the named container is running, one second per attempt

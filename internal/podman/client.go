@@ -7,6 +7,7 @@ package podman
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -277,11 +278,15 @@ func (c *Client) requestStatus(ctx context.Context, method, path string) (int, e
 }
 
 type containerInspect struct {
-	ID      string `json:"Id"`
-	Name    string `json:"Name"`
-	Pod     string `json:"Pod"`
-	IsInfra bool   `json:"IsInfra"`
-	State   struct {
+	ID        string  `json:"Id"`
+	Name      string  `json:"Name"`
+	Pod       *string `json:"Pod"`
+	IsInfra   bool    `json:"IsInfra"`
+	IsService bool    `json:"IsService"`
+	Config    struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
+	State struct {
 		Status string `json:"Status"`
 	} `json:"State"`
 }
@@ -315,6 +320,39 @@ func (c *Client) inspectContainer(ctx context.Context, name string) (*containerI
 func (c *Client) ContainerIsRunning(ctx context.Context, name string) (bool, error) {
 	info, err := c.inspectContainer(ctx, name)
 	return info != nil && info.State.Status == "running", err
+}
+
+// RemoveExitedContainerWithLabel removes a verified standalone container by
+// ID, leaving running containers, dependents and volumes intact.
+func (c *Client) RemoveExitedContainerWithLabel(ctx context.Context, name, label, value string) error {
+	info, err := c.inspectContainer(ctx, name)
+	if err != nil || info == nil {
+		return err
+	}
+	if info.Name != name || info.Pod == nil || *info.Pod != "" || info.IsInfra || info.IsService ||
+		value == "" || info.Config.Labels[label] != value ||
+		(info.State.Status != "exited" && info.State.Status != "stopped") {
+		return nil
+	}
+	id, err := hex.DecodeString(info.ID)
+	if err != nil || len(id) != 32 {
+		return fmt.Errorf("inspect container %s: invalid container ID", name)
+	}
+
+	// Use the immutable ID and let Podman reject a container restarted after inspection.
+	status, err := c.requestStatus(ctx, http.MethodDelete, "/v4.0.0/libpod/containers/"+info.ID)
+	if err != nil {
+		return err
+	}
+	switch status {
+	case http.StatusOK, http.StatusNoContent:
+		logger.Debug("removed exited container %s", name)
+		return nil
+	case http.StatusNotFound:
+		return nil
+	default:
+		return apiStatusError(status)
+	}
 }
 
 // StreamPost performs a POST request and returns the raw response body for

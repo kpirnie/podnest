@@ -5,7 +5,9 @@
 package server
 
 import (
+	"context"
 	"net/http"
+	"time"
 
 	"podnest/internal/apiutil"
 	"podnest/internal/db"
@@ -55,7 +57,7 @@ func (s *Server) recreateReadiness(w http.ResponseWriter, _ *http.Request) {
 	}
 }
 
-func (s *Server) recreateAllSites(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 	if !s.checkRecreateReadiness(w) {
 		return
 	}
@@ -72,6 +74,7 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, _ *http.Request) {
 	}
 	handler := s.siteHandler()
 	results := make([]RecreateResult, 0, len(all))
+	failed := false
 	for _, site := range all {
 		if s.ctx.Err() != nil {
 			apiutil.ErrorMsg(w, http.StatusServiceUnavailable, "PodNest stopped before recreating every site")
@@ -82,17 +85,27 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, _ *http.Request) {
 		}
 
 		logger.Info("recreating site %s", site.Name)
-		status, err := handler.RecreateSite(s.ctx, site.ID, nil, false)
+		status, err := handler.RecreateSite(s.ctx, site.ID, nil)
 		result := RecreateResult{Name: site.Name, Status: status}
 		if err != nil {
 			logger.Error("recreate %s failed: %v", site.Name, err)
 			result.Error = err.Error()
+			failed = true
 		}
 		results = append(results, result)
 	}
 	if s.ctx.Err() != nil {
 		apiutil.ErrorMsg(w, http.StatusServiceUnavailable, "PodNest stopped during site recreation")
 		return
+	}
+	if !failed && r.URL.Query().Get("cleanup") == "true" {
+		ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
+		defer cancel()
+		if err := s.malware.CleanupExitedScanner(ctx); err != nil {
+			logger.Warn("recreate: scanner cleanup failed after site recreation: %v", err)
+			apiutil.ErrorMsg(w, http.StatusInternalServerError, "sites recreated but scanner cleanup failed")
+			return
+		}
 	}
 	apiutil.JSON(w, http.StatusOK, results)
 }

@@ -96,7 +96,7 @@ document.addEventListener("click", async (e) => {
         case "recreate":
             showProgressModal("Recreating Pod", "Recreating containers for this site - this may take a few minutes...");
             try {
-                await api.post(`/sites/${id}/recreate`, { prune: window.KP?.user?.role === 99 });
+                await api.post(`/sites/${id}/recreate`);
                 hideProgressModal();
                 toast.success("Pod recreated");
                 router.go("sites");
@@ -115,15 +115,13 @@ document.addEventListener("kp:bulk-action", async (e) => {
 
     const labels = { start: "Starting", stop: "Stopping", restart: "Restarting", flush: "Flushing Caches", recreate: "Recreating" };
 
-    // recreate is destructive and slow — its own note, a long per-call ceiling, and a
-    // prune flag so the server sweeps dangling images at the tail of each rebuild
+    // allow more time for pod recreation than for the other site actions
     const message = action === "recreate" ? "Please hold while we update your Pods" : "Please wait...";
-    const body = action === "recreate" ? { prune: window.KP?.user?.role === 99 } : undefined;
     const timeout = action === "recreate" ? 20 * 60 * 1000 : undefined;
     showProgressModal(`${labels[action]} ${ids.length} Site${ids.length !== 1 ? "s" : ""}`, message);
 
     const results = await Promise.allSettled(
-        ids.map(id => api.post(`/sites/${id}/${action}`, body, timeout))
+        ids.map(id => api.post(`/sites/${id}/${action}`, undefined, timeout))
     );
 
     hideProgressModal();

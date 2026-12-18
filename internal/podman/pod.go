@@ -396,7 +396,7 @@ func (c *Client) removePodMemberForReplacement(ctx context.Context, spec *Contai
 	if err != nil {
 		return err
 	}
-	if old.Pod != inspect.ID || old.Name != name || old.IsInfra || old.ID == inspect.InfraContainerID {
+	if old.Pod == nil || *old.Pod != inspect.ID || old.Name != name || old.IsInfra || old.ID == inspect.InfraContainerID {
 		return fmt.Errorf("container %s is not a replaceable member of pod %s", name, pod)
 	}
 
@@ -745,39 +745,6 @@ func (c *Client) WatchEvents(ctx context.Context, onEvent func()) error {
 		}
 		onEvent()
 	}
-}
-
-// PruneOrphanedPods removes any site pods (prefixed pn-) that are in a degraded or created state
-// and have no matching site — known holds the pod names of every site in the database
-func (c *Client) PruneOrphanedPods(ctx context.Context, known map[string]bool) error {
-
-	// loop through the pod statuses of "degraded" and "created" to find any pods that are in those states, and for each status, send a request to list the pods with a filter for that status, then delete any site pod that no longer belongs to a site, logging any errors that occur during the deletion process
-	for _, status := range []string{"degraded", "created"} {
-		var pods []struct {
-			Name string `json:"Name"`
-		}
-
-		// send the request to list the pods with a filter for the current status and handle any errors that occur
-		if err := c.get(ctx, "/v4.0.0/libpod/pods/json?filters="+
-			url.QueryEscape(`{"status":["`+status+`"]}`), &pods); err != nil {
-			logger.Error("failed to list pods with status %s: %v", status, err)
-			continue
-		}
-
-		// a known site's pod is never touched here — after a host reboot it can sit
-		// in created or degraded until startup restore brings it back up
-		for _, p := range pods {
-			if strings.HasPrefix(p.Name, "pn-") && !known[p.Name] {
-				if err := c.delete(ctx, "/v4.0.0/libpod/pods/"+p.Name+"?force=true"); err != nil {
-					logger.Error("failed to delete pod %s: %v", p.Name, err)
-				}
-			}
-		}
-	}
-
-	// log the completion of the prune operation for orphaned pods and return nil to indicate success
-	logger.Debug("pruned orphaned pods")
-	return nil
 }
 
 // PruneImages removes dangling (untagged) images from the local store —

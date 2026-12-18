@@ -31,21 +31,28 @@ var recreateCmd = &cobra.Command{
 // recreateAll holds the all flag value
 var recreateAll bool
 var recreateWaitReady bool
+var recreateCleanup bool
 
 // add the 'recreate' command and its flags to the root command
 func init() {
 	rootCmd.AddCommand(recreateCmd)
 	recreateCmd.Flags().BoolVar(&recreateAll, "all", false, "Recreate every site that has a pod")
 	recreateCmd.Flags().BoolVar(&recreateWaitReady, "wait-ready", false, "Wait for site startup without recreating any sites")
+	recreateCmd.Flags().BoolVar(&recreateCleanup, "cleanup", false, "Remove disposable PodNest leftovers after a successful recreation")
+	_ = recreateCmd.Flags().MarkHidden("cleanup")
+	recreateCmd.MarkFlagsMutuallyExclusive("wait-ready", "cleanup")
 	recreateCmd.MarkFlagsMutuallyExclusive("all", "wait-ready")
 }
 
 // runRecreate rebuilds every site pod in turn, attempting every site even when
-// an earlier one fails, then returns a summary error so a partial rebuild is
-// never followed by cleanup that would hide it.
+// an earlier one fails. A partial rebuild skips optional cleanup and
+// returns a summary error.
 func runRecreate(cmd *cobra.Command, args []string) error {
 
 	// only the full sweep exists today — refuse a bare call rather than guess
+	if recreateCleanup && !recreateAll {
+		return fmt.Errorf("--cleanup requires --all")
+	}
 	if !recreateAll && !recreateWaitReady {
 		return fmt.Errorf("--all or --wait-ready is required")
 	}
@@ -66,7 +73,11 @@ func runRecreate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, "http://podnest/recreate", nil)
+	endpoint := "http://podnest/recreate"
+	if recreateCleanup {
+		endpoint += "?cleanup=true"
+	}
+	req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, endpoint, nil)
 	if err != nil {
 		return err
 	}
