@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"podnest/internal/logger"
 	"podnest/internal/models"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +50,7 @@ type PodInspect struct {
 	Name             string         `json:"Name"`
 	State            string         `json:"State"`
 	InfraContainerID string         `json:"InfraContainerID"`
+	NumContainers    *uint          `json:"NumContainers"`
 	Containers       []PodContainer `json:"Containers"`
 }
 
@@ -136,12 +138,14 @@ type ContainerStat struct {
 // PodSummary is a pod from the pod listing with its containers' states.
 type PodSummary struct {
 	Name       string                `json:"Name"`
+	InfraID    string                `json:"InfraId"`
 	Status     string                `json:"Status"`
 	Containers []PodSummaryContainer `json:"Containers"`
 }
 
 // PodSummaryContainer is one container's name and state within a PodSummary.
 type PodSummaryContainer struct {
+	ID     string `json:"Id"`
 	Names  string `json:"Names"`
 	Status string `json:"Status"`
 }
@@ -193,23 +197,34 @@ func (c *Client) CreatePod(ctx context.Context, name string, site *models.Site) 
 	// if the pod already exists, reuse it in place rather than failing — this lets
 	// recreate refresh container images without tearing down the pod, its netns, or
 	// its published ports, minimizing downtime during an image update
-	if exists, _ := c.PodExists(ctx, name); exists {
+	exists, err := c.PodExists(ctx, name)
+	if err != nil {
+		return "", fmt.Errorf("check pod %s before reuse: %w", name, err)
+	}
+	if exists {
 		inspect, err := c.InspectPod(ctx, name)
 		if err != nil {
-			logger.Error("failed to inspect existing pod %s for reuse: %v", name, err)
 			return "", err
 		}
 
-		// a pod that has lost its infra container rejects every container create —
-		// remove it and fall through to a fresh create instead of reusing it
-		if inspect.InfraContainerID == "" {
-			logger.Warn("pod %s has no infra container — removing it for a fresh create", name)
-			if err := c.RemovePod(ctx, name); err != nil {
-				return "", err
+		if inspect.InfraContainerID != "" {
+			infraExists, err := c.ContainerExists(ctx, inspect.InfraContainerID)
+			if err != nil {
+				return "", fmt.Errorf("check infra container for pod %s: %w", name, err)
 			}
-		} else {
-			logger.Debug("pod %s already exists — reusing ID %s", name, inspect.ID)
-			return inspect.ID, nil
+			if infraExists {
+				logger.Debug("pod %s already exists — reusing ID %s", name, inspect.ID)
+				return inspect.ID, nil
+			}
+		}
+
+		// Never tear down a pod with members to repair missing infra.
+		if inspect.NumContainers == nil || *inspect.NumContainers != 0 || len(inspect.Containers) != 0 {
+			return "", fmt.Errorf("pod %s has members but no verifiable infra container", name)
+		}
+		logger.Warn("pod %s has no containers — removing it for a fresh create", name)
+		if err := c.RemovePod(ctx, inspect.ID); err != nil {
+			return "", err
 		}
 	}
 
@@ -230,6 +245,9 @@ func (c *Client) CreatePod(ctx context.Context, name string, site *models.Site) 
 	if err := c.post(ctx, "/v4.0.0/libpod/pods/create", spec, &resp); err != nil {
 		logger.Error("failed to create pod %s: %v", name, err)
 		return "", err
+	}
+	if resp.ID == "" {
+		return "", fmt.Errorf("create pod %s: missing response ID", name)
 	}
 
 	// log the successful creation of the pod with its name and ID, and return the new pod's ID
@@ -313,6 +331,10 @@ func (c *Client) InspectPod(ctx context.Context, name string) (*PodInspect, erro
 		return nil, fmt.Errorf("inspect pod %s: %w", name, err)
 	}
 
+	if inspect.ID == "" || inspect.Name == "" || inspect.State == "" {
+		return nil, fmt.Errorf("inspect pod %s: incomplete response", name)
+	}
+
 	// log the successful inspection of the pod with its name and return the detailed state of the pod
 	logger.Debug("inspected pod %s", name)
 	return &inspect, nil
@@ -320,21 +342,7 @@ func (c *Client) InspectPod(ctx context.Context, name string) (*PodInspect, erro
 
 // PodExists returns true if the named pod exists
 func (c *Client) PodExists(ctx context.Context, name string) (bool, error) {
-
-	// send a request to the pod exists endpoint and handle any errors that occur
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
-		"http://d/v4.0.0/libpod/pods/"+name+"/exists", nil)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		logger.Error("failed to check if pod %s exists: %v", name, err)
-		return false, err
-	}
-	defer resp.Body.Close()
-
-	// return true if the response status code is 204 (No Content), indicating that the pod exists, otherwise return false
-	logger.Debug("checked if pod %s exists: %t", name, resp.StatusCode == 204)
-	return resp.StatusCode == 204, nil
-
+	return c.exists(ctx, "/v4.0.0/libpod/pods/"+url.PathEscape(name)+"/exists")
 }
 
 // CreateContainer creates a container within an existing pod
@@ -343,11 +351,18 @@ func (c *Client) CreateContainer(ctx context.Context, spec ContainerSpec) (strin
 	// replace any pre-existing container of the same name so creation doubles as an
 	// in-place image update: stop and remove the old container, then create the new
 	// one from the freshly pulled image (no-op on a clean create where none exists)
-	if exists, _ := c.ContainerExists(ctx, spec.Name); exists {
-		if err := c.RemoveContainer(ctx, spec.Name); err != nil {
-			logger.Error("failed to remove existing container %s before recreate: %v", spec.Name, err)
-			return "", err
+	if spec.Pod == "" {
+		exists, err := c.ContainerExists(ctx, spec.Name)
+		if err != nil {
+			return "", fmt.Errorf("check container %s before create: %w", spec.Name, err)
 		}
+		if exists {
+			if err := c.RemoveContainer(ctx, spec.Name); err != nil {
+				return "", err
+			}
+		}
+	} else if err := c.removePodMemberForReplacement(ctx, &spec); err != nil {
+		return "", err
 	}
 
 	// hold the response from the container creation endpoint, which will contain the new container's ID
@@ -358,10 +373,93 @@ func (c *Client) CreateContainer(ctx context.Context, spec ContainerSpec) (strin
 		logger.Error("failed to create container %s in pod %s: %v", spec.Name, spec.Pod, err)
 		return "", err
 	}
+	if resp.ID == "" {
+		return "", fmt.Errorf("create container %s: missing response ID", spec.Name)
+	}
 
 	/// log the successful creation of the container with its name, pod, and ID, and return the new container's ID
 	logger.Debug("created container %s in pod %s with ID %s", spec.Name, spec.Pod, resp.ID)
 	return resp.ID, nil
+}
+
+// removePodMemberForReplacement stops and removes only the inspected pod member.
+func (c *Client) removePodMemberForReplacement(ctx context.Context, spec *ContainerSpec) error {
+	pod, name := spec.Pod, spec.Name
+	old, err := c.inspectContainer(ctx, name)
+	if err != nil {
+		return fmt.Errorf("inspect container %s before replacement: %w", name, err)
+	}
+	if old == nil {
+		return nil
+	}
+	inspect, err := c.InspectPod(ctx, pod)
+	if err != nil {
+		return err
+	}
+	if old.Pod != inspect.ID || old.Name != name || old.IsInfra || old.ID == inspect.InfraContainerID {
+		return fmt.Errorf("container %s is not a replaceable member of pod %s", name, pod)
+	}
+
+	// Bind creation to the inspected pod even if its name is reused.
+	spec.Pod = inspect.ID
+	path := "/v4.0.0/libpod/containers/" + url.PathEscape(old.ID)
+	switch old.State.Status {
+	case "removing":
+		return fmt.Errorf("container %s is already being removed", name)
+	case "running", "paused", "stopping":
+		status, err := c.requestStatus(ctx, http.MethodPost, path+"/stop")
+		if err != nil {
+			return fmt.Errorf("stop container %s before replacement: %w", name, err)
+		}
+		if status != http.StatusNoContent && status != http.StatusNotModified {
+			return fmt.Errorf("stop container %s before replacement: %w", name, apiStatusError(status))
+		}
+	}
+
+	// Non-forced removal lets Podman reject live exec sessions and a container
+	// started again between stop and removal.
+	status, err := c.requestStatus(ctx, http.MethodDelete, path)
+	if err != nil {
+		return fmt.Errorf("remove container %s before replacement: %w", name, err)
+	}
+	if status == http.StatusOK || status == http.StatusNoContent {
+		return nil
+	}
+	removeErr := fmt.Errorf("remove container %s before replacement: %w", name, apiStatusError(status))
+	if status != http.StatusInternalServerError {
+		return removeErr
+	}
+
+	// A failed delete may remove the Libpod record while leaving storage
+	// behind. Ask for storage-only containers as well before reusing the name.
+	var containers []struct {
+		ID    string   `json:"Id"`
+		Names []string `json:"Names"`
+	}
+	if err := c.get(ctx, "/v4.0.0/libpod/containers/json?all=true&external=true", &containers); err != nil {
+		return fmt.Errorf("%w: verify removal: %w", removeErr, err)
+	}
+	if containers == nil {
+		return fmt.Errorf("%w: verify removal: missing container list", removeErr)
+	}
+	for _, container := range containers {
+		if container.ID == "" || container.ID == old.ID || slices.Contains(container.Names, name) {
+			return fmt.Errorf("%w: container removal or name availability could not be confirmed", removeErr)
+		}
+	}
+
+	for _, id := range []string{old.ID, name} {
+		exists, err := c.ContainerExists(ctx, id)
+		if err != nil {
+			return fmt.Errorf("%w: verify container %s: %w", removeErr, id, err)
+		}
+		if exists {
+			return fmt.Errorf("%w: container %s still exists", removeErr, id)
+		}
+	}
+
+	logger.Warn("recreate: %v. Old container is absent from Podman and container storage", removeErr)
+	return nil
 }
 
 // StartContainer starts a single container by name or ID

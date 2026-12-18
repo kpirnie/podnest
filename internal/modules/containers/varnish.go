@@ -18,7 +18,11 @@ func CreateVarnish(ctx context.Context, client modules.PodmanClient, cfg modules
 	// over from a previous enable so it cannot hold :80 in the pod netns
 	if cfg.Configs[models.ConfigVarnish]["enabled"] != "true" {
 		name := modules.ContainerName(cfg.Site.Name, "varnish")
-		if exists, _ := client.ContainerExists(ctx, name); exists {
+		exists, err := client.ContainerExists(ctx, name)
+		if err != nil {
+			return fmt.Errorf("check for disabled varnish: %w", err)
+		}
+		if exists {
 			if err := client.RemoveContainer(ctx, name); err != nil {
 				return fmt.Errorf("remove disabled varnish: %w", err)
 			}

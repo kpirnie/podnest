@@ -376,6 +376,12 @@ func (s *Server) reconcilePods() {
 		recoveryBlocked[site.SiteID] = site.State != "restored"
 	}
 
+	varnish, err := db.GetAllConfigsByType(s.cfg.DB, models.ConfigVarnish)
+	if err != nil {
+		logger.Warn("reconcilePods: failed to load varnish configuration: %v", err)
+		return
+	}
+
 	states := make(map[string][]models.ContainerHealth, len(sites))
 	for _, site := range sites {
 		if recoveryBlocked[site.ID] || s.backup.IsDRSiteRestoring(site.ID) || !modules.TypeModule(site.SiteType).HasPod() {
@@ -385,22 +391,32 @@ func (s *Server) reconcilePods() {
 		podName := podman.PodName(site.Name)
 		pod, ok := pods[podName]
 		if !ok {
-			if site.SiteStatus != models.StatusStopped {
+			if site.SiteStatus == models.StatusRunning {
 				_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusStopped)
 			}
 			continue
 		}
 
 		containers := make([]models.ContainerHealth, 0, len(pod.Containers))
+		infraRunning := false
 		for _, c := range pod.Containers {
 			containers = append(containers, models.ContainerHealth{Name: c.Names, Status: c.Status})
+			if pod.InfraID != "" && c.ID == pod.InfraID {
+				infraRunning = strings.EqualFold(c.Status, "running")
+			}
 		}
 		states[podName] = containers
 
-		if pod.Status == "Running" && site.SiteStatus != models.StatusRunning {
-			logger.Debug("reconcilePods: correcting site %d status to running", site.ID)
-			_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusRunning)
-		} else if pod.Status != "Running" && site.SiteStatus == models.StatusRunning {
+		if site.SiteStatus != models.StatusRunning {
+			continue
+		}
+		switch pod.Status {
+		case "Running", "Degraded":
+			if !infraRunning || !modules.SiteContainersRunning(site, varnish[site.ID]["enabled"] == "true", containers) {
+				logger.Warn("reconcilePods: site %d pod is missing running containers", site.ID)
+				_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusError)
+			}
+		case "Stopped", "Exited", "Created":
 			logger.Debug("reconcilePods: correcting site %d status to stopped", site.ID)
 			_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusStopped)
 		}

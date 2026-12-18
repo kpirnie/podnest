@@ -611,32 +611,41 @@ func setSiteDBUser(siteDir, dbUser string) error {
 	return setWPConfigDBUser(siteDir, dbUser)
 }
 
-// confirmPodRunning checks if the pod is running within the timeout period for the site type.
-func (h *Handler) confirmPodRunning(ctx context.Context, podName string, siteType int) bool {
-
-	// default timeout is 30 seconds, but some site types may require more time to start up
-	timeout := 30 * time.Second
-	if m := modules.TypeModule(siteType); m != nil {
-		timeout = m.StartupTimeout()
+// confirmPodRunning waits for the site pod and its required containers to run.
+func (h *Handler) confirmPodRunning(ctx context.Context, site *models.Site) bool {
+	podName := podman.PodName(site.Name)
+	varnish, err := db.GetConfigsBySiteAndType(h.DB, site.ID, models.ConfigVarnish)
+	if err != nil {
+		logger.Warn("confirmPodRunning: could not load varnish configuration for site %d: %v", site.ID, err)
+		return false
 	}
-	deadline := time.Now().Add(timeout)
 
-	// poll the pod state until it is running or the timeout expires
-	for time.Now().Before(deadline) {
+	timeout := modules.TypeModule(site.SiteType).StartupTimeout()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	for {
 		inspect, err := h.Podman.InspectPod(ctx, podName)
-		if err == nil && inspect.State == "Running" {
-			return true
+		if err == nil && inspect.State == "Running" && inspect.InfraContainerID != "" {
+			containers := make([]models.ContainerHealth, 0, len(inspect.Containers))
+			infraRunning := false
+			for _, c := range inspect.Containers {
+				containers = append(containers, models.ContainerHealth{Name: c.Name, Status: c.State})
+				if c.ID == inspect.InfraContainerID {
+					infraRunning = strings.EqualFold(c.State, "running")
+				}
+			}
+			if infraRunning && modules.SiteContainersRunning(site, varnish["enabled"] == "true", containers) {
+				return true
+			}
 		}
 		select {
 		case <-ctx.Done():
+			logger.Warn("confirmPodRunning: pod '%s' did not reach running state: %v", podName, ctx.Err())
 			return false
 		case <-time.After(2 * time.Second):
 		}
 	}
-
-	// log a warning if the pod did not start in time
-	logger.Warn("confirmPodRunning: pod '%s' did not start within %v", podName, timeout)
-	return false
 }
 
 // clearDirContents removes all files and directories within the specified directory.

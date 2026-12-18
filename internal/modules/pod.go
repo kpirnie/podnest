@@ -7,6 +7,8 @@ package modules
 import (
 	"context"
 	"fmt"
+	"strings"
+
 	"podnest/internal/models"
 )
 
@@ -28,4 +30,33 @@ func PullImagesAndCreatePod(ctx context.Context, client PodmanClient, cfg PodCon
 		return fmt.Errorf("create pod %s: %w", podName, err)
 	}
 	return nil
+}
+
+// SiteContainersRunning reports whether every required member of the site pod is running.
+func SiteContainersRunning(site *models.Site, varnishEnabled bool, containers []models.ContainerHealth) bool {
+	m := TypeModule(site.SiteType)
+	roles := []string{"nginx"}
+	if m.HasDatabase() {
+		roles = append(roles, "db", "pma")
+	}
+	if m.HasRedis() {
+		roles = append(roles, "redis")
+	}
+	if role := m.RuntimeContainerRole(); role != "" {
+		roles = append(roles, role)
+	}
+	if varnishEnabled {
+		roles = append(roles, "varnish")
+	}
+
+	running := make(map[string]bool, len(containers))
+	for _, container := range containers {
+		running[container.Name] = strings.EqualFold(container.Status, "running")
+	}
+	for _, role := range roles {
+		if !running[ContainerName(site.Name, role)] {
+			return false
+		}
+	}
+	return true
 }

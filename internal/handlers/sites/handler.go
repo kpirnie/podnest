@@ -888,7 +888,7 @@ func (h *Handler) apiSiteStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// update the site status to restarting in the database to reflect the start operation
-	if !h.confirmPodRunning(r.Context(), podman.PodName(site.Name), site.SiteType) {
+	if !h.confirmPodRunning(r.Context(), site) {
 		logger.Error("pod for site %d did not reach running state after start", site.ID)
 		_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusError)
 		apiutil.ErrorMsg(w, http.StatusInternalServerError, "pod failed to reach running state")
@@ -1289,7 +1289,7 @@ func (h *Handler) RecreateSite(ctx context.Context, site *models.Site, installWo
 	}
 
 	// confirm the pod is running after recreation, logging an error and returning an internal server error response if the pod does not reach a running state
-	if !h.confirmPodRunning(bgCtx, podman.PodName(site.Name), site.SiteType) {
+	if !h.confirmPodRunning(bgCtx, site) {
 		logger.Error("pod for site %d did not reach running state after recreate", site.ID)
 		revertDBUser()
 		_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusError)
@@ -1315,35 +1315,33 @@ func (h *Handler) RecreateSite(ctx context.Context, site *models.Site, installWo
 
 	// run mariadb-upgrade if the DB version has changed — a caller that exits
 	// once this returns must wait on it, or the upgrade dies with the process
-	if waitUpgrade {
+	if waitUpgrade || wasStopped {
 		h.maybeUpgradeMariaDB(bgCtx, site)
 	} else {
 		go h.maybeUpgradeMariaDB(context.Background(), site)
 	}
 
-	// prune dangling images left behind by the refreshed pod — runs only when the
-	// caller opted in (bulk recreate) and only here, after the pod is confirmed
-	// running, so cleanup can never race ahead of the rebuild even if the client
-	// connection has already dropped
+	// Return a previously stopped site to stopped before reporting success.
+	status := models.StatusRunning
+	if wasStopped {
+		if err := h.Podman.StopPod(bgCtx, podman.PodName(site.Name)); err != nil {
+			_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusError)
+			return "", fmt.Errorf("stop previously stopped site %s after rebuild: %w", site.Name, err)
+		}
+		status = models.StatusStopped
+	}
+	if err := db.UpdateSiteStatus(h.DB, site.ID, status); err != nil {
+		return "", fmt.Errorf("save site %s status after rebuild: %w", site.Name, err)
+	}
+
+	// Prune dangling images only after the requested rebuild completes.
 	if prune {
 		if _, err := h.Podman.PruneImages(bgCtx); err != nil {
 			logger.Warn("recreate: image prune failed for site %s: %v", site.Name, err)
 		}
 	}
 
-	// return a previously stopped site to stopped now the rebuild is confirmed
-	if wasStopped {
-		if err := h.Podman.StopPod(bgCtx, podman.PodName(site.Name)); err != nil {
-			logger.Warn("recreate: failed to stop site %s after rebuild: %v", site.Name, err)
-		} else {
-			_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusStopped)
-			return "stopped", nil
-		}
-	}
-
-	// update the site status to running in the database and report the running status
-	_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusRunning)
-	return "running", nil
+	return models.SiteStatusMap[status], nil
 }
 
 // apiRenameSite renames a site in place — the database schema, the site
@@ -1437,7 +1435,7 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 			apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not start the site to rename it")
 			return
 		}
-		if !h.confirmPodRunning(ctx, podman.PodName(oldName), site.SiteType) {
+		if !h.confirmPodRunning(ctx, site) {
 			apiutil.ErrorMsg(w, http.StatusInternalServerError, "site did not start — rename aborted")
 			return
 		}
@@ -1567,7 +1565,7 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not rebuild the pod — rename rolled back")
 		return
 	}
-	if !h.confirmPodRunning(ctx, podman.PodName(newName), site.SiteType) {
+	if !h.confirmPodRunning(ctx, site) {
 		rollback("pod startup", fmt.Errorf("pod did not reach running state"))
 		apiutil.ErrorMsg(w, http.StatusInternalServerError, "the renamed pod did not start — rename rolled back")
 		return

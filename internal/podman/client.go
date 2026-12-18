@@ -8,11 +8,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"podnest/internal/logger"
 	"time"
 )
@@ -217,7 +219,7 @@ func checkStatus(resp *http.Response) error {
 	}
 
 	// Podman can echo container environment variables and command arguments.
-	return fmt.Errorf("podman API error %d", resp.StatusCode)
+	return apiStatusError(resp.StatusCode)
 }
 
 // StreamRaw is a public wrapper around the stream method for streaming endpoints
@@ -235,35 +237,84 @@ func (c *Client) PostJSON(ctx context.Context, path string, body any, out any) e
 	return c.post(ctx, path, body, out)
 }
 
-// ContainerExists returns true if the named container exists and is running
+type apiStatusError int
+
+func (e apiStatusError) Error() string {
+	return fmt.Sprintf("podman API error %d", e)
+}
+
+// ContainerExists returns true if the named container exists.
 func (c *Client) ContainerExists(ctx context.Context, name string) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://d/v4.0.0/libpod/containers/"+name+"/exists", nil)
+	return c.exists(ctx, "/v4.0.0/libpod/containers/"+url.PathEscape(name)+"/exists")
+}
+
+func (c *Client) exists(ctx context.Context, path string) (bool, error) {
+	status, err := c.requestStatus(ctx, http.MethodGet, path)
 	if err != nil {
-		logger.Error("failed to create container exists request for %s: %v", name, err)
 		return false, err
+	}
+	switch status {
+	case http.StatusNoContent:
+		return true, nil
+	case http.StatusNotFound:
+		return false, nil
+	default:
+		return false, apiStatusError(status)
+	}
+}
+
+func (c *Client) requestStatus(ctx context.Context, method, path string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, method, "http://d"+path, nil)
+	if err != nil {
+		return 0, err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		logger.Error("failed to check if container %s exists: %v", name, err)
-		return false, err
+		return 0, err
 	}
 	defer resp.Body.Close()
-	logger.Debug("checked if container %s exists: %t", name, resp.StatusCode == 204)
-	return resp.StatusCode == 204, nil
+	return resp.StatusCode, nil
+}
+
+type containerInspect struct {
+	ID      string `json:"Id"`
+	Name    string `json:"Name"`
+	Pod     string `json:"Pod"`
+	IsInfra bool   `json:"IsInfra"`
+	State   struct {
+		Status string `json:"Status"`
+	} `json:"State"`
+}
+
+func (c *Client) inspectContainer(ctx context.Context, name string) (*containerInspect, error) {
+	var info containerInspect
+	err := c.get(ctx, "/v4.0.0/libpod/containers/"+url.PathEscape(name)+"/json", &info)
+	if errors.Is(err, apiStatusError(http.StatusNotFound)) {
+		// Some Podman versions use inspect 404 for any lookup error.
+		exists, checkErr := c.ContainerExists(ctx, name)
+		if checkErr != nil {
+			return nil, errors.Join(err, checkErr)
+		}
+		if !exists {
+			return nil, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	switch info.State.Status {
+	case "created", "initialized", "running", "paused", "stopping", "stopped", "exited", "removing":
+		if info.ID != "" {
+			return &info, nil
+		}
+	}
+	return nil, fmt.Errorf("inspect container %s: missing identity or invalid state", name)
 }
 
 // ContainerIsRunning reports whether the named container exists and is in the running state.
 func (c *Client) ContainerIsRunning(ctx context.Context, name string) (bool, error) {
-	var info struct {
-		State struct {
-			Status string `json:"Status"`
-		} `json:"State"`
-	}
-	if err := c.GetJSON(ctx, "/v4.0.0/libpod/containers/"+name+"/json", &info); err != nil {
-		// treat any error (including 404) as not running
-		return false, nil
-	}
-	return info.State.Status == "running", nil
+	info, err := c.inspectContainer(ctx, name)
+	return info != nil && info.State.Status == "running", err
 }
 
 // StreamPost performs a POST request and returns the raw response body for
