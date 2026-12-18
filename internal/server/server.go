@@ -84,6 +84,11 @@ type Server struct {
 	drEnrollMu sync.Mutex
 	drStatusMu sync.Mutex
 	drChanged chan struct{}
+
+	controlLock      atomic.Pointer[os.File]
+	panelReady       atomic.Bool
+	siteStartupReady atomic.Bool
+	recreateBusy     atomic.Bool
 }
 
 // New initialises the server and registers all routes
@@ -140,10 +145,8 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("read disaster recovery lock: %w", err)
 	}
-	if restoreStatus.Active || len(restoreStatus.Sites) > 0 {
-		if err := s.startRecoverySocket(); err != nil {
-			return err
-		}
+	if err := s.startControlSocket(restoreStatus.Active || len(restoreStatus.Sites) > 0); err != nil {
+		return fmt.Errorf("start local control socket: %w", err)
 	}
 	if restoreStatus.Active {
 		s.http.Addr = fmt.Sprintf("127.0.0.1:%d", s.cfg.Port)
@@ -289,6 +292,7 @@ func (s *Server) Start() error {
 		}
 	})
 
+	s.panelReady.Store(true)
 	logger.Debug("PodNest server is started")
 	return s.http.ListenAndServe()
 }
@@ -384,6 +388,9 @@ func (s *Server) shutdown(ctx context.Context) error {
 // Stop drains the panel and proxy, waits for every tracked background
 // goroutine, then waits out in-flight backup and import jobs.
 func (s *Server) Stop() {
+	if lock := s.controlLock.Swap(nil); lock != nil {
+		defer lock.Close()
+	}
 	s.cancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)

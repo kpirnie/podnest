@@ -55,24 +55,35 @@ func runUpdateQueued() error {
 		return err
 	}
 
-	// the flag lives in a directory the podnest user controls — Lstat so root
-	// never follows a planted symlink, and only a regular file counts
+	// Check again under the lock in case another timer invocation consumed it.
 	flag := updateFlagPath(s)
-	fi, err := os.Lstat(flag)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
+	if _, err := os.Lstat(flag); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
 		return err
 	}
-	// Remove unlinks the entry itself, never a symlink's target
+
+	lock, err := lockPanelUpdate()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
+	// The panel controls the flag directory, so never follow the flag as a symlink.
+	fi, err := os.Lstat(flag)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	defer os.Remove(flag)
 	if !fi.Mode().IsRegular() {
 		return fmt.Errorf("%s is not a regular file — ignoring", flag)
 	}
 
 	fmt.Println(">>> Update requested from the panel")
-	return runUpdate()
+	return updatePanel()
 }
 
 // ensureUpdateTimer writes and enables the root update timer and service when

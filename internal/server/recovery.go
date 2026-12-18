@@ -7,6 +7,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime"
 	"net"
@@ -20,8 +21,9 @@ import (
 	"podnest/internal/backup"
 	"podnest/internal/handlers/sites"
 	"podnest/internal/logger"
-	"podnest/internal/models"
 	"podnest/web"
+
+	"golang.org/x/sys/unix"
 )
 
 type drRestoreRequest struct {
@@ -107,15 +109,45 @@ func (s *Server) apiResumeRecovery(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) startRecoverySocket() error {
+func (s *Server) startControlSocket(withRecovery bool) error {
 	dir := filepath.Join(s.cfg.AppPath, ".disaster-recovery")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
+	var info unix.Stat_t
+	if err := unix.Lstat(dir, &info); err != nil {
+		return err
+	}
+	if info.Mode&unix.S_IFMT != unix.S_IFDIR || info.Mode&0077 != 0 || info.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("control socket directory must be private")
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "control.lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		lock.Close()
+		return fmt.Errorf("lock local control socket: %w", err)
+	}
+	started := false
+	defer func() {
+		if !started {
+			lock.Close()
+		}
+	}()
+
 	path := filepath.Join(dir, backup.DRControlSocket)
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSocket == 0 {
-			return fmt.Errorf("recovery control path is not a socket")
+			return fmt.Errorf("local control path is not a socket")
+		}
+		conn, err := net.DialTimeout("unix", path, time.Second)
+		if err == nil {
+			conn.Close()
+			return fmt.Errorf("local control socket is already in use")
+		}
+		if !errors.Is(err, unix.ECONNREFUSED) {
+			return err
 		}
 		if err := os.Remove(path); err != nil {
 			return err
@@ -131,21 +163,31 @@ func (s *Server) startRecoverySocket() error {
 		listener.Close()
 		return err
 	}
+	s.controlLock.Store(lock)
 	// The socket is accessible only to the service account. Host pdnctl
 	// connects through podman exec as that account.
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /", s.apiRecoveryStatus)
-	mux.HandleFunc("POST /", s.apiResumeRecovery)
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	if withRecovery {
+		mux.HandleFunc("GET /{$}", s.apiRecoveryStatus)
+		mux.HandleFunc("POST /{$}", s.apiResumeRecovery)
+	}
+	mux.HandleFunc("GET /recreate", s.recreateReadiness)
+	mux.HandleFunc("POST /recreate", s.recreateAllSites)
+	control := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	s.goTracked(func() {
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			logger.Error("recovery control socket: %v", err)
+		if err := control.Serve(listener); err != nil && err != http.ErrServerClosed {
+			logger.Error("local control socket: %v", err)
 		}
 	})
 	s.goTracked(func() {
 		<-s.ctx.Done()
-		_ = server.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
+		defer cancel()
+		if err := control.Shutdown(ctx); err != nil {
+			_ = control.Close()
+		}
 	})
+	started = true
 	return nil
 }
 
@@ -179,16 +221,13 @@ func (s *Server) runRecovery(request drRestoreRequest) {
 	handler := &sites.Handler{
 		DB: s.cfg.DB, AppPath: s.cfg.AppPath, HostAppPath: s.cfg.HostAppPath,
 		PodmanSock: s.cfg.PodmanSock, Podman: s.podman, PodmanClient: s.podman,
-		WPUpdate: s.wpupdate, SFTP: s.sftp, Proxy: s.proxy, Backup: s.backup,
+		WPUpdate: s.wpupdate, SFTP: s.sftp, Backup: s.backup,
 	}
-	err := s.backup.RunDRRestore(ctx, request.Retry, request.Name, func(ctx context.Context, site *models.Site) error {
-		_, err := handler.RecreateSite(ctx, site, nil, false, true)
-		return err
-	})
+	err := s.backup.RunDRRestore(ctx, request.Retry, request.Name, handler.RecreateRecoveredSite)
 	if err != nil {
 		logger.Warn("site recovery: %v", err)
 	}
-	if s.proxy != nil {
+	if s.panelReady.Load() {
 		_ = s.proxy.WarmCaches(false)
 	}
 }

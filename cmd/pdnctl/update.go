@@ -8,11 +8,13 @@ package main
 // file (or switches channels via --version and persists it), rewrites the
 // unit's image tag, and restarts the service.
 import (
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
 )
 
 // flag for the update subcommand — empty means keep the channel in the state file
@@ -37,8 +39,37 @@ func init() {
 	rootCmd.AddCommand(updateCmd)
 }
 
-// runUpdate carries out the pull + tag rewrite + restart
+// lockPanelUpdate keeps manual and queued updates from restarting an active upgrade.
+func lockPanelUpdate() (*os.File, error) {
+	lock, err := os.OpenFile(stateDir+"/update.lock", os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open panel update lock: %w", err)
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		lock.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, fmt.Errorf("a PodNest update or upgrade is already running")
+		}
+		return nil, fmt.Errorf("lock panel update: %w", err)
+	}
+	return lock, nil
+}
+
+// runUpdate takes the host update lock for a standalone update.
 func runUpdate() error {
+	if _, err := loadState(); err != nil {
+		return err
+	}
+	lock, err := lockPanelUpdate()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return updatePanel()
+}
+
+// updatePanel pulls and restarts the management container with the host update lock held.
+func updatePanel() error {
 
 	s, err := loadState()
 	if err != nil {

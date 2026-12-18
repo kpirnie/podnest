@@ -23,7 +23,6 @@ import (
 	"podnest/internal/handlers/rproxy"
 	"podnest/internal/handlers/security"
 	"podnest/internal/handlers/settings"
-	"podnest/internal/handlers/sites"
 	"podnest/internal/handlers/ssl"
 	"podnest/internal/handlers/users"
 	"podnest/internal/handlers/wpcli"
@@ -135,18 +134,7 @@ func (s *Server) routes() http.Handler {
 	api := http.NewServeMux()
 
 	// sites — CRUD, lifecycle, clone
-	sitesHandler := &sites.Handler{
-		DB:           s.cfg.DB,
-		AppPath:      s.cfg.AppPath,
-		HostAppPath:  s.cfg.HostAppPath,
-		PodmanSock:   s.cfg.PodmanSock,
-		Podman:       s.podman,
-		PodmanClient: s.podman,
-		Proxy:        s.proxy,
-		SFTP:         s.sftp,
-		Backup:       s.backup,
-		WPUpdate:     s.wpupdate,
-	}
+	sitesHandler := s.siteHandler()
 	sitesHandler.RegisterRoutes(api)
 
 	// domains
@@ -162,7 +150,7 @@ func (s *Server) routes() http.Handler {
 	redirectsHandler.RegisterRoutes(api)
 
 	// configs
-	configsHandler := &configs.Handler{DB: s.cfg.DB, AppPath: s.cfg.AppPath, Podman: s.podman, Proxy: s.proxy, Resolve: sitesHandler.ResolveSite, WPUpdate: s.wpupdate}
+	configsHandler := &configs.Handler{DB: s.cfg.DB, AppPath: s.cfg.AppPath, Podman: s.podman, Proxy: s.proxy, Resolve: sitesHandler.ResolveSite, ResolveMutation: sitesHandler.ResolveSiteMutation, WPUpdate: s.wpupdate}
 	configsHandler.RegisterRoutes(api)
 
 	// logs
@@ -170,7 +158,7 @@ func (s *Server) routes() http.Handler {
 	logsHandler.RegisterRoutes(api)
 
 	// container health streaming + per-container restart
-	healthHandler := &health.Handler{Cache: s.stats, Podman: s.podman, Resolve: sitesHandler.ResolveSite}
+	healthHandler := &health.Handler{Cache: s.stats, Podman: s.podman, Resolve: sitesHandler.ResolveSite, ResolveMutation: sitesHandler.ResolveSiteMutation}
 	healthHandler.RegisterRoutes(api)
 
 	// wpcli

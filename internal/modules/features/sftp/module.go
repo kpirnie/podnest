@@ -7,8 +7,11 @@ package sftp
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 
+	"podnest/internal/apiutil"
+	"podnest/internal/backup"
 	"podnest/internal/models"
 	"podnest/internal/modules"
 	"podnest/internal/sftp"
@@ -18,6 +21,7 @@ import (
 type Module struct {
 	DB      *sql.DB
 	Manager *sftp.Manager
+	Backup  *backup.Manager
 }
 
 // FeatureID returns the unique key for this feature.
@@ -39,7 +43,17 @@ func (m Module) RegisterRoutes(mux *http.ServeMux, resolve modules.SiteResolver)
 		if !ok {
 			return
 		}
-		m.apiRegenerateSFTPPassword(w, r, site)
+		claim, fresh, err := m.Backup.ClaimMutableSite(r.Context(), site.ID, backup.ClaimSiteMutation)
+		if err != nil {
+			if errors.Is(err, backup.ErrSiteBusy) || errors.Is(err, backup.ErrSiteRecovery) {
+				apiutil.Error(w, http.StatusConflict, err)
+			} else {
+				apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not claim site for password change")
+			}
+			return
+		}
+		defer claim.Release()
+		m.apiRegenerateSFTPPassword(w, r, fresh)
 	})
 	mux.HandleFunc("GET /sites/{id}/sftp-password", func(w http.ResponseWriter, r *http.Request) {
 		site, ok := resolve(w, r)

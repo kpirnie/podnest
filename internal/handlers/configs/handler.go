@@ -47,6 +47,7 @@ type Handler struct {
 	Podman   ConfigPodman
 	Proxy    ConfigProxy
 	Resolve  modules.SiteResolver
+	ResolveMutation modules.SiteMutationResolver
 	WPUpdate *wpupdate.Manager
 }
 
@@ -124,11 +125,12 @@ func discardConfigPlaceholders(values map[string]string) {
 }
 
 func (h *Handler) apiUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	site, ok := h.Resolve(w, r)
+	site, release, ok := h.ResolveMutation(w, r)
 	if !ok {
 		logger.Error("failed to resolve site for config update")
 		return
 	}
+	defer release()
 
 	configType, err := resolveConfigType(w, r)
 	if err != nil {
@@ -186,11 +188,12 @@ func (h *Handler) apiUpdateConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) apiResetConfig(w http.ResponseWriter, r *http.Request) {
-	site, ok := h.Resolve(w, r)
+	site, release, ok := h.ResolveMutation(w, r)
 	if !ok {
 		logger.Error("failed to resolve site for config reset")
 		return
 	}
+	defer release()
 
 	configType, err := resolveConfigType(w, r)
 	if err != nil {
@@ -263,11 +266,12 @@ func (h *Handler) apiExportConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) apiImportConfig(w http.ResponseWriter, r *http.Request) {
-	site, ok := h.Resolve(w, r)
+	site, release, ok := h.ResolveMutation(w, r)
 	if !ok {
 		logger.Error("apiImportConfig: failed to resolve site")
 		return
 	}
+	defer release()
 
 	configType, err := resolveConfigType(w, r)
 	if err != nil {

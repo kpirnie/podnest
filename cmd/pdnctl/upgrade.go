@@ -39,6 +39,12 @@ func runUpgrade() error {
 		return err
 	}
 
+	lock, err := lockPanelUpdate()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
 	// Verify the original key file before updating the service.
 	u, err := user.Lookup(s.User)
 	if err != nil {
@@ -51,13 +57,9 @@ func runUpgrade() error {
 		return err
 	}
 
-	if err := runUpdate(); err != nil {
+	if err := updatePanel(); err != nil {
 		return err
 	}
-	if err := runPullImages(); err != nil {
-		return err
-	}
-
 	s, err = loadState()
 	if err != nil {
 		return err
@@ -69,9 +71,20 @@ func runUpgrade() error {
 		return fmt.Errorf("podnest container did not come up after the update")
 	}
 
+	// Wait for the new panel to finish site startup before refreshing images.
+	fmt.Println(">>> Waiting for PodNest site startup")
+	if err := userRun(s.User, s.UID, "podman", "exec", "podnest",
+		"podnest", "recreate", "--wait-ready", "--app-path", "/opt/podnest",
+	); err != nil {
+		return fmt.Errorf("PodNest is not ready to recreate sites: %w", err)
+	}
+	if err := runPullImages(); err != nil {
+		return err
+	}
+
 	fmt.Println(">>> Recreating site pods")
 	if err := userRun(s.User, s.UID, "podman", "exec", "podnest",
-		"podnest", "recreate", "--all", "--app-path", "/opt/podnest", "--socket", "/run/podman/podman.sock",
+		"podnest", "recreate", "--all", "--app-path", "/opt/podnest",
 	); err != nil {
 		return fmt.Errorf("site recreate failed: %w", err)
 	}

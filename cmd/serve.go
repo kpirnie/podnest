@@ -197,6 +197,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	modules.RegisterFeature(sftpfeature.Module{
 		DB:      database,
 		Manager: sftpMgr,
+		Backup:  backupMgr,
 	})
 
 	// register the stats module

@@ -16,6 +16,9 @@ import (
 // Passed to feature modules at route registration time.
 type SiteResolver func(w http.ResponseWriter, r *http.Request) (*models.Site, bool)
 
+// SiteMutationResolver authorizes a change and returns the site's release function.
+type SiteMutationResolver func(w http.ResponseWriter, r *http.Request) (*models.Site, func(), bool)
+
 // SiteTypeModule is implemented by every site-type module.
 // The platform calls these methods; no switch statements on SiteType exist outside modules.
 type SiteTypeModule interface {

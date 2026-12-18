@@ -37,6 +37,7 @@ type Handler struct {
 	Cache   HealthCache
 	Podman  ContainerRestarter
 	Resolve modules.SiteResolver
+	ResolveMutation modules.SiteMutationResolver
 }
 
 var upgrader = websocket.Upgrader{
@@ -148,10 +149,11 @@ func (h *Handler) apiHealthStream(w http.ResponseWriter, r *http.Request) {
 
 // apiContainerRestart restarts a single named container within the site's pod.
 func (h *Handler) apiContainerRestart(w http.ResponseWriter, r *http.Request) {
-	site, ok := h.Resolve(w, r)
+	site, release, ok := h.ResolveMutation(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 
 	role := r.PathValue("container")
 	switch role {

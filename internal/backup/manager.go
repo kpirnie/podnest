@@ -27,9 +27,14 @@ import (
 //go:embed maintenance.html
 var maintenanceHTML []byte
 
-// ErrSiteBusy reports a restore or import refused because the site already has
-// a restore, import, backup or push running.
-var ErrSiteBusy = errors.New("a restore, import, backup or push is already running on this site")
+// ErrSiteBusy reports that another operation owns the site claim.
+var ErrSiteBusy = errors.New("another operation is already running on this site")
+
+// ErrSiteRecovery reports an operation blocked by initial or incomplete site recovery.
+var ErrSiteRecovery = errors.New("complete site recovery before modifying this site")
+
+// ErrSiteMissing reports a site removed before a mutation could claim it.
+var ErrSiteMissing = errors.New("site not found")
 
 // constants for restic binary path and maintenance mode file names
 const (
@@ -54,6 +59,8 @@ type Manager struct {
 	jobCtx      context.Context
 	jobCancel   context.CancelFunc
 	siteChanged atomic.Pointer[func(int64)]
+
+	siteRegistration sync.RWMutex // keep a new site record and its first claim together
 }
 
 // New returns a backup Manager
@@ -178,6 +185,7 @@ const (
 	ClaimRecreate
 	ClaimDisasterRestore
 	ClaimPermissionRepair
+	ClaimSiteMutation
 )
 
 // SiteClaim is one operation's hold on a site. Release frees the site only
@@ -197,15 +205,62 @@ func (c *SiteClaim) Release() {
 	}
 }
 
+// CreateClaimedSite registers a new site and holds it until provisioning finishes.
+func (m *Manager) CreateClaimedSite(site *models.Site) (*SiteClaim, error) {
+	m.siteRegistration.Lock()
+	defer m.siteRegistration.Unlock()
+	if err := db.CreateSite(m.db, site); err != nil {
+		return nil, err
+	}
+	return m.tryClaim(site.ID, ClaimSiteMutation)
+}
+
 // TryClaim claims the site for kind without waiting, failing with ErrSiteBusy
 // while another operation holds it. The claim is the check, so there is no
 // window between testing the site and taking it.
 func (m *Manager) TryClaim(siteID int64, kind ClaimKind) (*SiteClaim, error) {
+	m.siteRegistration.RLock()
+	defer m.siteRegistration.RUnlock()
+	return m.tryClaim(siteID, kind)
+}
+
+func (m *Manager) tryClaim(siteID int64, kind ClaimKind) (*SiteClaim, error) {
 	c := &SiteClaim{m: m, siteID: siteID, kind: kind, done: make(chan struct{})}
 	if _, loaded := m.claims.LoadOrStore(siteID, c); loaded {
 		return nil, ErrSiteBusy
 	}
 	return c, nil
+}
+
+// ClaimMutableSite claims a site before checking recovery and loading its latest record.
+func (m *Manager) ClaimMutableSite(ctx context.Context, siteID int64, kind ClaimKind) (*SiteClaim, *models.Site, error) {
+	claim, err := m.TryClaim(siteID, kind)
+	if err != nil {
+		return nil, nil, err
+	}
+	active, err := m.InDRRecovery()
+	if err == nil && active {
+		err = ErrSiteRecovery
+	}
+	if err == nil {
+		var needed bool
+		needed, err = db.SiteNeedsRecovery(ctx, m.db, siteID)
+		if err == nil && needed {
+			err = ErrSiteRecovery
+		}
+	}
+	if err == nil {
+		var site *models.Site
+		site, err = db.GetSiteByID(m.db, siteID)
+		if err == nil && site != nil {
+			return claim, site, nil
+		}
+		if err == nil {
+			err = ErrSiteMissing
+		}
+	}
+	claim.Release()
+	return nil, nil, err
 }
 
 // WaitClaim claims the site for kind, blocking until the current holder

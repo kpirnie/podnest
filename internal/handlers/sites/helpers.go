@@ -686,7 +686,8 @@ func (h *Handler) maybeUpgradeMariaDB(ctx context.Context, site *models.Site) {
 	podEnv := append(os.Environ(), "CONTAINER_HOST=unix://"+h.PodmanSock)
 
 	// retry for up to 2 minutes — the DB is usually still initializing right after the pod comes up
-	deadline := time.Now().Add(2 * time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	for {
 		cmd := exec.CommandContext(ctx, "podman",
 			"exec", "--user=mysql", "-e", "MYSQL_PWD", dbContainer,
@@ -699,11 +700,12 @@ func (h *Handler) maybeUpgradeMariaDB(ctx context.Context, site *models.Site) {
 		if err == nil {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ctx.Done():
 			logger.Warn("maybeUpgradeMariaDB: site %s: %v — %s", site.Name, err, string(out))
 			return
+		case <-time.After(5 * time.Second):
 		}
-		time.Sleep(5 * time.Second)
 	}
 
 	// log that the upgrade check is complete

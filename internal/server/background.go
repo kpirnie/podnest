@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"podnest/internal/auth"
+	"podnest/internal/backup"
 	"podnest/internal/db"
 	"podnest/internal/fileutil"
 	"podnest/internal/logger"
@@ -245,8 +246,14 @@ func (s *Server) repairStartupPermissions() {
 		if s.ctx.Err() != nil {
 			return
 		}
-		if err := fileutil.RepairSitePermissions(s.ctx, s.cfg.DB, s.sitesBase(), site, false); err != nil {
-			logger.Error("startup permissions: site %s: %v", site.Name, err)
+		claim, fresh, err := s.backup.ClaimMutableSite(s.ctx, site.ID, backup.ClaimPermissionRepair)
+		if err != nil {
+			continue
+		}
+		err = fileutil.RepairSitePermissions(s.ctx, s.cfg.DB, s.sitesBase(), fresh, false)
+		claim.Release()
+		if err != nil {
+			logger.Error("startup permissions: site %s: %v", fresh.Name, err)
 		}
 	}
 }
@@ -270,37 +277,38 @@ func (s *Server) startupRestore() {
 			continue
 		}
 
-		// pod-less site types (reverse proxies) have nothing to restore
-		if !modules.TypeModule(site.SiteType).HasPod() {
-			continue
-		}
-
-		podName := podman.PodName(site.Name)
-		exists, err := s.podman.PodExists(context.Background(), podName)
-		if err != nil {
-			logger.Error("startupRestore: could not check pod existence for site %s: %v", site.Name, err)
-			continue
-		}
-
-		if !exists {
-			logger.Warn("startupRestore: pod for site %s no longer exists, marking stopped", site.Name)
-			_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusStopped)
-			continue
-		}
-
-		if err := s.podman.StartPod(context.Background(), podName); err != nil {
-			if strings.Contains(err.Error(), "304") {
-				logger.Debug("startupRestore: pod %s already running", podName)
-				_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusRunning)
-				continue
-			}
-			logger.Error("startupRestore: failed to start pod for site %s: %v", site.Name, err)
-			_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusStopped)
-			continue
-		}
-
-		logger.Debug("startupRestore: pod for site %s restored successfully", site.Name)
+		s.restoreStartupSite(site.ID)
 	}
+}
+
+func (s *Server) restoreStartupSite(siteID int64) {
+	claim, site, err := s.backup.ClaimMutableSite(s.ctx, siteID, backup.ClaimSiteMutation)
+	if err != nil {
+		return
+	}
+	defer claim.Release()
+	if site.SiteStatus != models.StatusRunning || !modules.TypeModule(site.SiteType).HasPod() {
+		return
+	}
+
+	podName := podman.PodName(site.Name)
+	exists, err := s.podman.PodExists(s.ctx, podName)
+	if err != nil {
+		logger.Error("startupRestore: could not check pod existence for site %s: %v", site.Name, err)
+		return
+	}
+	if !exists {
+		logger.Warn("startupRestore: pod for site %s no longer exists, marking stopped", site.Name)
+		_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusStopped)
+		return
+	}
+
+	if err := s.podman.StartPod(s.ctx, podName); err != nil {
+		logger.Error("startupRestore: failed to start pod for site %s: %v", site.Name, err)
+		_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusError)
+		return
+	}
+	logger.Debug("startupRestore: pod for site %s restored successfully", site.Name)
 }
 
 // watchPodStates keeps DB site statuses and the cached container states in
@@ -329,7 +337,9 @@ func (s *Server) watchPodStates() {
 		}
 	})
 
-	s.reconcilePods()
+	if s.reconcilePods() {
+		s.siteStartupReady.Store(true)
+	}
 	ticker := time.NewTicker(podStateBackstop)
 	defer ticker.Stop()
 	for {
@@ -347,29 +357,34 @@ func (s *Server) watchPodStates() {
 			default:
 			}
 		}
-		s.reconcilePods()
+		if s.reconcilePods() {
+			s.siteStartupReady.Store(true)
+		}
 	}
 }
 
 // reconcilePods lists every pod once, caches each site pod's container
 // states, and corrects DB site statuses that have drifted from the pod state.
-func (s *Server) reconcilePods() {
+func (s *Server) reconcilePods() bool {
 	sites, err := db.GetAllSites(s.cfg.DB)
 	if err != nil {
 		logger.Error("reconcilePods: failed to load sites: %v", err)
-		return
+		return false
 	}
 
 	pods, err := s.podman.ListPods(s.ctx)
 	if err != nil {
 		logger.Error("reconcilePods: failed to list pods: %v", err)
-		return
+		return false
 	}
 
 	restore, err := s.backup.DRRestoreStatus(s.ctx)
 	if err != nil {
 		logger.Warn("reconcilePods: failed to read site recovery state: %v", err)
-		return
+		return false
+	}
+	if restore.Active {
+		return false
 	}
 	recoveryBlocked := make(map[int64]bool)
 	for _, site := range restore.Sites {
@@ -379,7 +394,7 @@ func (s *Server) reconcilePods() {
 	varnish, err := db.GetAllConfigsByType(s.cfg.DB, models.ConfigVarnish)
 	if err != nil {
 		logger.Warn("reconcilePods: failed to load varnish configuration: %v", err)
-		return
+		return false
 	}
 
 	states := make(map[string][]models.ContainerHealth, len(sites))
@@ -392,7 +407,7 @@ func (s *Server) reconcilePods() {
 		pod, ok := pods[podName]
 		if !ok {
 			if site.SiteStatus == models.StatusRunning {
-				_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusStopped)
+				s.reconcileSiteStatus(site.ID)
 			}
 			continue
 		}
@@ -410,19 +425,68 @@ func (s *Server) reconcilePods() {
 		if site.SiteStatus != models.StatusRunning {
 			continue
 		}
-		switch pod.Status {
-		case "Running", "Degraded":
-			if !infraRunning || !modules.SiteContainersRunning(site, varnish[site.ID]["enabled"] == "true", containers) {
-				logger.Warn("reconcilePods: site %d pod is missing running containers", site.ID)
-				_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusError)
-			}
-		case "Stopped", "Exited", "Created":
-			logger.Debug("reconcilePods: correcting site %d status to stopped", site.ID)
-			_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusStopped)
+		status := reconciledPodStatus(pod.Status, infraRunning && modules.SiteContainersRunning(site, varnish[site.ID]["enabled"] == "true", containers))
+		if status != models.StatusRunning {
+			s.reconcileSiteStatus(site.ID)
 		}
 	}
 
 	s.stats.setStates(states)
+	return true
+}
+
+func reconciledPodStatus(podStatus string, containersRunning bool) int {
+	switch podStatus {
+	case "Running", "Degraded":
+		if !containersRunning {
+			return models.StatusError
+		}
+	case "Stopped", "Exited", "Created":
+		return models.StatusStopped
+	}
+	return models.StatusRunning
+}
+
+// reconcileSiteStatus rechecks a possible status change under the site's claim.
+func (s *Server) reconcileSiteStatus(siteID int64) {
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	defer cancel()
+	claim, site, err := s.backup.ClaimMutableSite(ctx, siteID, backup.ClaimSiteMutation)
+	if err != nil {
+		return
+	}
+	defer claim.Release()
+	if site.SiteStatus != models.StatusRunning || !modules.TypeModule(site.SiteType).HasPod() {
+		return
+	}
+
+	podName := podman.PodName(site.Name)
+	pod, err := s.podman.InspectPod(ctx, podName)
+	if err != nil {
+		exists, checkErr := s.podman.PodExists(ctx, podName)
+		if checkErr == nil && !exists {
+			_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, models.StatusStopped)
+		}
+		return
+	}
+	varnish, err := db.GetConfigsBySiteAndType(s.cfg.DB, site.ID, models.ConfigVarnish)
+	if err != nil {
+		return
+	}
+
+	containers := make([]models.ContainerHealth, 0, len(pod.Containers))
+	infraRunning := false
+	for _, c := range pod.Containers {
+		containers = append(containers, models.ContainerHealth{Name: c.Name, Status: c.State})
+		if pod.InfraContainerID != "" && c.ID == pod.InfraContainerID {
+			infraRunning = strings.EqualFold(c.State, "running")
+		}
+	}
+	status := reconciledPodStatus(pod.State, infraRunning && modules.SiteContainersRunning(site, varnish["enabled"] == "true", containers))
+	if status != site.SiteStatus {
+		logger.Debug("reconcilePods: correcting site %d status to %s", site.ID, models.SiteStatusMap[status])
+		_ = db.UpdateSiteStatus(s.cfg.DB, site.ID, status)
+	}
 }
 
 // rotateLogs detaches and archives nonempty access and WAF logs at local
@@ -843,52 +907,8 @@ func (s *Server) mariadbUpgradeChecker() {
 		}
 
 		for _, site := range sites {
-			if !modules.TypeModule(site.SiteType).HasDatabase() {
-				continue
-			}
-			if site.SiteStatus != models.StatusRunning {
-				continue
-			}
-
-			envPath := filepath.Join(s.cfg.AppPath, "sites", site.Name, ".env")
-			rootPass, err := readEnvFile(envPath, "DB_ROOT_PASS")
-			if err != nil || rootPass == "" {
-				logger.Warn("mariadbUpgradeChecker: site %s: DB_ROOT_PASS missing", site.Name)
-				continue
-			}
-
-			dbContainer := podman.ContainerName(site.Name, "db")
-
-			// base env for both execs — password is passed by name only, never in argv
-			podEnv := append(os.Environ(), "CONTAINER_HOST=unix://"+s.cfg.PodmanSock)
-
-			// probe for the mismatch — SHOW FUNCTION STATUS triggers the error
-			probeCmd := exec.CommandContext(ctx, "podman",
-				"exec", "-e", "MYSQL_PWD", dbContainer,
-				"mariadb", "-uroot",
-				"-e", "SHOW FUNCTION STATUS LIMIT 1;",
-			)
-
-			// capped append forces a new backing array so probe/upgrade envs don't alias
-			probeCmd.Env = append(podEnv[:len(podEnv):len(podEnv)], "MYSQL_PWD="+rootPass)
-			probeOut, probeErr := probeCmd.CombinedOutput()
-			if probeErr == nil {
-				continue // no mismatch
-			}
-			if !strings.Contains(string(probeOut), "Column count of mysql.proc is wrong") {
-				continue // different error, not ours to fix
-			}
-
-			logger.Warn("mariadbUpgradeChecker: mysql.proc mismatch on site %s — running mariadb-upgrade", site.Name)
-			upgradeCmd := exec.CommandContext(ctx, "podman",
-				"exec", "-e", "MYSQL_PWD", dbContainer,
-				"mariadb-upgrade", "-uroot",
-			)
-			upgradeCmd.Env = append(podEnv[:len(podEnv):len(podEnv)], "MYSQL_PWD="+rootPass)
-			if out, err := upgradeCmd.CombinedOutput(); err != nil {
-				logger.Error("mariadbUpgradeChecker: mariadb-upgrade failed for site %s: %v — %s", site.Name, err, string(out))
-			} else {
-				logger.Debug("mariadbUpgradeChecker: mariadb-upgrade complete for site %s", site.Name)
+			if site.SiteStatus == models.StatusRunning && modules.TypeModule(site.SiteType).HasDatabase() {
+				s.checkSiteMariaDBUpgrade(ctx, site.ID)
 			}
 		}
 	}
@@ -898,5 +918,60 @@ func (s *Server) mariadbUpgradeChecker() {
 	defer ticker.Stop()
 	for s.tick(ticker) {
 		run()
+	}
+}
+
+func (s *Server) checkSiteMariaDBUpgrade(ctx context.Context, siteID int64) {
+	claim, site, err := s.backup.ClaimMutableSite(ctx, siteID, backup.ClaimSiteMutation)
+	if err != nil {
+		return
+	}
+	defer claim.Release()
+	if !modules.TypeModule(site.SiteType).HasDatabase() {
+		return
+	}
+	if site.SiteStatus != models.StatusRunning {
+		return
+	}
+
+	envPath := filepath.Join(s.cfg.AppPath, "sites", site.Name, ".env")
+	rootPass, err := readEnvFile(envPath, "DB_ROOT_PASS")
+	if err != nil || rootPass == "" {
+		logger.Warn("mariadbUpgradeChecker: site %s: DB_ROOT_PASS missing", site.Name)
+		return
+	}
+
+	dbContainer := podman.ContainerName(site.Name, "db")
+
+	// base env for both execs — password is passed by name only, never in argv
+	podEnv := append(os.Environ(), "CONTAINER_HOST=unix://"+s.cfg.PodmanSock)
+
+	// probe for the mismatch — SHOW FUNCTION STATUS triggers the error
+	probeCmd := exec.CommandContext(ctx, "podman",
+		"exec", "-e", "MYSQL_PWD", dbContainer,
+		"mariadb", "-uroot",
+		"-e", "SHOW FUNCTION STATUS LIMIT 1;",
+	)
+
+	// capped append forces a new backing array so probe/upgrade envs don't alias
+	probeCmd.Env = append(podEnv[:len(podEnv):len(podEnv)], "MYSQL_PWD="+rootPass)
+	probeOut, probeErr := probeCmd.CombinedOutput()
+	if probeErr == nil {
+		return // no mismatch
+	}
+	if !strings.Contains(string(probeOut), "Column count of mysql.proc is wrong") {
+		return // different error, not ours to fix
+	}
+
+	logger.Warn("mariadbUpgradeChecker: mysql.proc mismatch on site %s — running mariadb-upgrade", site.Name)
+	upgradeCmd := exec.CommandContext(ctx, "podman",
+		"exec", "-e", "MYSQL_PWD", dbContainer,
+		"mariadb-upgrade", "-uroot",
+	)
+	upgradeCmd.Env = append(podEnv[:len(podEnv):len(podEnv)], "MYSQL_PWD="+rootPass)
+	if out, err := upgradeCmd.CombinedOutput(); err != nil {
+		logger.Error("mariadbUpgradeChecker: mariadb-upgrade failed for site %s: %v — %s", site.Name, err, string(out))
+	} else {
+		logger.Debug("mariadbUpgradeChecker: mariadb-upgrade complete for site %s", site.Name)
 	}
 }

@@ -82,6 +82,7 @@ type Handler struct {
 	PodmanClient *podman.Client
 	Backup       *backup.Manager
 	WPUpdate     *wpupdate.Manager
+	StartupReady func() bool
 }
 
 // errPodNotRunning reports a recreated pod that never reached a running state.
@@ -180,6 +181,43 @@ func (h *Handler) ResolveSite(w http.ResponseWriter, r *http.Request) (*models.S
 // SiteRecovering reports whether disaster recovery currently owns the site.
 func (h *Handler) SiteRecovering(siteID int64) bool {
 	return h.Backup != nil && h.Backup.IsDRSiteRestoring(siteID)
+}
+
+// ErrSiteStartup reports that the panel is still restoring site state.
+var ErrSiteStartup = errors.New("PodNest is still restoring site state")
+
+func (h *Handler) claimMutableSite(ctx context.Context, id int64, kind backup.ClaimKind) (*backup.SiteClaim, *models.Site, error) {
+	if h.StartupReady != nil && !h.StartupReady() {
+		return nil, nil, ErrSiteStartup
+	}
+	return h.Backup.ClaimMutableSite(ctx, id, kind)
+}
+
+func siteMutationError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrSiteStartup):
+		apiutil.Error(w, http.StatusServiceUnavailable, err)
+	case errors.Is(err, backup.ErrSiteBusy), errors.Is(err, backup.ErrSiteRecovery):
+		apiutil.Error(w, http.StatusConflict, err)
+	case errors.Is(err, backup.ErrSiteMissing):
+		apiutil.Error(w, http.StatusNotFound, err)
+	default:
+		apiutil.Error(w, http.StatusInternalServerError, err)
+	}
+}
+
+// ResolveSiteMutation authorizes the request and holds the site until the caller releases it.
+func (h *Handler) ResolveSiteMutation(w http.ResponseWriter, r *http.Request) (*models.Site, func(), bool) {
+	site, ok := h.ResolveSite(w, r)
+	if !ok {
+		return nil, nil, false
+	}
+	claim, fresh, err := h.claimMutableSite(r.Context(), site.ID, backup.ClaimSiteMutation)
+	if err != nil {
+		siteMutationError(w, err)
+		return nil, nil, false
+	}
+	return fresh, claim.Release, true
 }
 
 // apiListSites returns a list of sites accessible to the authenticated user.
@@ -408,11 +446,13 @@ func (h *Handler) apiCreateSite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// create the site record in the database and handle any errors during creation
-	if err := db.CreateSite(h.DB, site); err != nil {
+	claim, err := h.Backup.CreateClaimedSite(site)
+	if err != nil {
 		logger.Error("failed to create site record for '%s': %v", req.Name, err)
 		apiutil.Error(w, http.StatusInternalServerError, err)
 		return
 	}
+	defer claim.Release()
 
 	// if the site type is a reverse proxy, handle domain creation and certificate obtaining
 	if site.SiteType == models.SiteTypeReverseProxy {
@@ -638,10 +678,11 @@ func (h *Handler) apiCreateSite(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) apiUpdateSite(w http.ResponseWriter, r *http.Request) {
 
 	// resolve the site from the request path and ensure the user has access to it
-	site, ok := h.ResolveSite(w, r)
+	site, release, ok := h.ResolveSiteMutation(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 
 	// define a struct to capture the expected JSON payload for site updates
 	var req struct {
@@ -865,15 +906,16 @@ func requirePod(w http.ResponseWriter, site *models.Site) bool {
 func (h *Handler) apiSiteStart(w http.ResponseWriter, r *http.Request) {
 
 	// resolve the site from the request path and ensure the user has access to it
-	site, ok := h.ResolveSite(w, r)
+	site, release, ok := h.ResolveSiteMutation(w, r)
 	if !ok {
 		return
 	}
-	if needed, err := db.SiteNeedsRecovery(r.Context(), h.DB, site.ID); err != nil || needed {
-		apiutil.ErrorMsg(w, http.StatusConflict, "complete site recovery before starting or recreating the site")
-		return
-	}
-
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			release()
+		}
+	}()
 
 	if !requirePod(w, site) {
 		return
@@ -895,19 +937,22 @@ func (h *Handler) apiSiteStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// run mariadb-upgrade if the DB version has changed
-	go h.maybeUpgradeMariaDB(context.Background(), site)
-
 	// update the site status to running in the database and return a JSON response indicating the running status
 	_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusRunning)
+	handedOff = true
+	h.Backup.Go(func(ctx context.Context) {
+		defer release()
+		h.maybeUpgradeMariaDB(ctx, site)
+	})
 	apiutil.JSON(w, http.StatusOK, map[string]string{"status": "running"})
 }
 
 func (h *Handler) apiSiteStop(w http.ResponseWriter, r *http.Request) {
-	site, ok := h.ResolveSite(w, r)
+	site, release, ok := h.ResolveSiteMutation(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 	if !requirePod(w, site) {
 		return
 	}
@@ -924,15 +969,11 @@ func (h *Handler) apiSiteStop(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) apiSiteRestart(w http.ResponseWriter, r *http.Request) {
 
 	// resolve the site from the request path and ensure the user has access to it
-	site, ok := h.ResolveSite(w, r)
+	site, release, ok := h.ResolveSiteMutation(w, r)
 	if !ok {
 		return
 	}
-	if needed, err := db.SiteNeedsRecovery(r.Context(), h.DB, site.ID); err != nil || needed {
-		apiutil.ErrorMsg(w, http.StatusConflict, "complete site recovery before starting or recreating the site")
-		return
-	}
-
+	defer release()
 
 	if !requirePod(w, site) {
 		return
@@ -1074,24 +1115,9 @@ func (h *Handler) apiSiteRecreate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if needed, err := db.SiteNeedsRecovery(r.Context(), h.DB, site.ID); err != nil || needed {
-		apiutil.ErrorMsg(w, http.StatusConflict, "complete site recovery before starting or recreating the site")
-		return
-	}
-
-
 	if !requirePod(w, site) {
 		return
 	}
-
-	// hold the site for the whole recreate so no backup, restore, import,
-	// rename or delete can run against it while its pod and .env are rewritten
-	claim, err := h.Backup.TryClaim(site.ID, backup.ClaimRecreate)
-	if err != nil {
-		apiutil.ErrorMsg(w, http.StatusConflict, err.Error())
-		return
-	}
-	defer claim.Release()
 
 	// define a struct to capture the expected JSON payload for site recreation, including options for WordPress installation and image pruning
 	var recreateReq struct {
@@ -1105,7 +1131,7 @@ func (h *Handler) apiSiteRecreate(w http.ResponseWriter, r *http.Request) {
 	// Older clients send prune on every recreate. Keep the recreate available
 	// to site managers and restrict host-wide pruning to administrators.
 	prune := recreateReq.Prune && auth.UserFromContext(r.Context()).Role == models.RoleAdmin
-	status, err := h.RecreateSite(context.Background(), site, recreateReq.InstallWordPress, prune, false)
+	status, err := h.RecreateSite(context.Background(), site.ID, recreateReq.InstallWordPress, prune)
 	switch {
 	case errors.Is(err, fileutil.ErrPathEscape):
 		apiutil.Error(w, http.StatusBadRequest, err)
@@ -1114,18 +1140,40 @@ func (h *Handler) apiSiteRecreate(w http.ResponseWriter, r *http.Request) {
 		apiutil.ErrorMsg(w, http.StatusInternalServerError, errPodNotRunning.Error())
 		return
 	case err != nil:
-		apiutil.Error(w, http.StatusInternalServerError, err)
+		siteMutationError(w, err)
 		return
 	}
-	h.Proxy.PurgeRespCache(site.ID)
 	apiutil.JSON(w, http.StatusOK, map[string]string{"status": status})
 }
 
-// RecreateSite rebuilds a site's pod on fresh images — pulling them, rewriting
-// the varnish config, refreshing WordPress core, and re-provisioning the pod —
-// then confirms it is running. A previously stopped site is stopped again once
-// healthy. It returns the site's resulting status.
-func (h *Handler) RecreateSite(ctx context.Context, site *models.Site, installWordPress *bool, prune, waitUpgrade bool) (string, error) {
+// RecreateSite rebuilds a site while holding the panel's site claim.
+func (h *Handler) RecreateSite(ctx context.Context, siteID int64, installWordPress *bool, prune bool) (string, error) {
+	claim, site, err := h.claimMutableSite(ctx, siteID, backup.ClaimRecreate)
+	if err != nil {
+		return "", err
+	}
+	defer claim.Release()
+
+	if !modules.TypeModule(site.SiteType).HasPod() {
+		return "", fmt.Errorf("site %s has no pod", site.Name)
+	}
+	status, err := h.recreateSite(ctx, site, installWordPress, prune)
+	if err == nil {
+		h.Proxy.PurgeRespCache(siteID)
+	}
+	return status, err
+}
+
+// RecreateRecoveredSite provisions the restored pod while the DR worker owns its claim.
+func (h *Handler) RecreateRecoveredSite(ctx context.Context, site *models.Site) error {
+	if !h.Backup.IsDRSiteRestoring(site.ID) {
+		return fmt.Errorf("site recovery does not own the claim")
+	}
+	_, err := h.recreateSite(ctx, site, nil, false)
+	return err
+}
+
+func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWordPress *bool, prune bool) (string, error) {
 
 	// a stopped site is rebuilt and confirmed healthy, then stopped again —
 	// refreshing its containers must not bring it back online
@@ -1313,13 +1361,8 @@ func (h *Handler) RecreateSite(ctx context.Context, site *models.Site, installWo
 		}
 	}
 
-	// run mariadb-upgrade if the DB version has changed — a caller that exits
-	// once this returns must wait on it, or the upgrade dies with the process
-	if waitUpgrade || wasStopped {
-		h.maybeUpgradeMariaDB(bgCtx, site)
-	} else {
-		go h.maybeUpgradeMariaDB(context.Background(), site)
-	}
+	// Keep the site claim until any database upgrade is finished.
+	h.maybeUpgradeMariaDB(bgCtx, site)
 
 	// Return a previously stopped site to stopped before reporting success.
 	status := models.StatusRunning
@@ -1618,10 +1661,16 @@ func (h *Handler) apiPruneImages(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) apiSiteClone(w http.ResponseWriter, r *http.Request) {
 
 	// resolve the source site from the request path and ensure the user has access to it
-	src, ok := h.ResolveSite(w, r)
+	src, releaseSource, ok := h.ResolveSiteMutation(w, r)
 	if !ok {
 		return
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			releaseSource()
+		}
+	}()
 
 	// disallow cloning of reverse proxy sites, returning a bad request response if the source site is of that type
 	if src.SiteType == models.SiteTypeReverseProxy {
@@ -1728,11 +1777,17 @@ func (h *Handler) apiSiteClone(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// create the new site record in the database for the clone, returning an internal server error response if the creation fails
-	if err := db.CreateSite(h.DB, clone); err != nil {
+	claim, err := h.Backup.CreateClaimedSite(clone)
+	if err != nil {
 		logger.Error("apiSiteClone: failed to create clone record '%s': %v", req.Name, err)
 		apiutil.Error(w, http.StatusInternalServerError, err)
 		return
 	}
+	defer func() {
+		if !handedOff {
+			claim.Release()
+		}
+	}()
 
 	// generate a random password for the SFTP user associated with the cloned site and handle any errors during password generation
 	sftpPass, err := auth.GeneratePassword()
@@ -1959,7 +2014,10 @@ func (h *Handler) apiSiteClone(w http.ResponseWriter, r *http.Request) {
 	apiutil.JSON(w, http.StatusAccepted, map[string]any{"id": clone.ID, "name": clone.Name})
 
 	// create the pod for the cloned site in a separate goroutine, ensuring it is created with the appropriate configurations and credentials, and handle any errors during pod creation by cleaning up the clone record and directory
+	handedOff = true
 	h.Backup.Go(func(jobCtx context.Context) {
+		defer releaseSource()
+		defer claim.Release()
 		podCtx, podCancel := context.WithTimeout(jobCtx, 10*time.Minute)
 		defer podCancel()
 
