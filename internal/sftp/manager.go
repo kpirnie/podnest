@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +29,49 @@ const (
 	sftpUIDBase         = 3000
 	capsLabel           = "app.podnest.sftp-caps"
 	capsRev             = "2"
+	accountAPILabel     = "app.podnest.sftp-account-api"
+	accountHelper       = "/usr/local/sbin/podnest-sftp-account"
 )
+
+var siteAccountName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+type containerAccountAPI struct {
+	ID      string
+	Running bool
+	Version string
+}
+
+// accountAPI resolves the running container by ID so commands cannot cross a replacement.
+func (m *Manager) accountAPI(ctx context.Context) (containerAccountAPI, error) {
+	exists, err := m.client.ContainerExists(ctx, GlobalContainerName)
+	if err != nil || !exists {
+		return containerAccountAPI{}, err
+	}
+	var info struct {
+		ID    string `json:"Id"`
+		State struct {
+			Running *bool
+		}
+		Config struct {
+			Labels map[string]string
+		}
+	}
+	if err := m.client.GetJSON(ctx, "/v4.0.0/libpod/containers/"+GlobalContainerName+"/json", &info); err != nil {
+		return containerAccountAPI{}, err
+	}
+	if info.ID == "" || info.State.Running == nil {
+		return containerAccountAPI{}, fmt.Errorf("incomplete SFTP container inspection")
+	}
+	version := info.Config.Labels[accountAPILabel]
+	if version != "" && version != "1" {
+		return containerAccountAPI{}, fmt.Errorf("unsupported SFTP account API")
+	}
+	return containerAccountAPI{ID: info.ID, Running: *info.State.Running, Version: version}, nil
+}
+
+func validPasswordRecord(password string) bool {
+	return password != "" && !strings.ContainsAny(password, ":\r\n\x00")
+}
 
 // Manager manages the global SFTP container
 type Manager struct {
@@ -78,7 +121,7 @@ func (m *Manager) Ensure(ctx context.Context) error {
 	// users.conf is derived state — rebuild it from the credential table so a
 	// lost or truncated file cannot orphan every site's SFTP login
 	if err := m.reconcileUsersConf(); err != nil {
-		logger.Error("SFTP: users.conf reconcile failed: %v", err)
+		return fmt.Errorf("SFTP: reconcile users.conf: %w", err)
 	}
 
 	// a container created before FOWNER was granted cannot finish adduser, so
@@ -89,9 +132,7 @@ func (m *Manager) Ensure(ctx context.Context) error {
 		if err := m.create(ctx); err != nil {
 			return err
 		}
-		m.importAsserted.Store(true)
-		m.assertImportDirs(ctx)
-		return nil
+		return m.finishStart(ctx)
 	}
 
 	// if already running nothing to do
@@ -100,6 +141,9 @@ func (m *Manager) Ensure(ctx context.Context) error {
 		return err
 	}
 	if running {
+		if err := m.waitForAccounts(ctx); err != nil {
+			return err
+		}
 		logger.Debug("global SFTP container already running")
 		if m.importAsserted.CompareAndSwap(false, true) {
 			m.assertImportDirs(ctx)
@@ -113,24 +157,72 @@ func (m *Manager) Ensure(ctx context.Context) error {
 		return err
 	}
 	if exists {
+		api, err := m.accountAPI(ctx)
+		if err != nil {
+			return err
+		}
+		if api.Version == "" && !api.Running {
+			// Legacy images retain removed accounts in their writable layer.
+			// Recreate from the manifest while keeping the mounted data and keys.
+			if err := m.create(ctx); err != nil {
+				return err
+			}
+			return m.finishStart(ctx)
+		}
 		logger.Debug("SFTP: container stopped or crashed, attempting restart")
 		if err := m.client.StartContainer(ctx, GlobalContainerName); err != nil {
 			logger.Error("SFTP: restart failed: %v", err)
 			return err
 		}
-		logger.Debug("global SFTP container restarted")
-		m.importAsserted.Store(true)
-		m.assertImportDirs(ctx)
-		return nil
+		return m.finishStart(ctx)
 	}
 
 	logger.Debug("SFTP container does not exist, creating it...")
 	if err := m.create(ctx); err != nil {
 		return err
 	}
+	return m.finishStart(ctx)
+}
+
+func (m *Manager) finishStart(ctx context.Context) error {
+	if err := m.waitForAccounts(ctx); err != nil {
+		return err
+	}
 	m.importAsserted.Store(true)
 	m.assertImportDirs(ctx)
 	return nil
+}
+
+// waitForAccounts waits until the Debian entrypoint has finished provisioning accounts.
+func (m *Manager) waitForAccounts(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		api, err := m.accountAPI(ctx)
+		if err != nil {
+			return err
+		}
+		if !api.Running {
+			return fmt.Errorf("SFTP container stopped before its accounts were ready")
+		}
+		if api.Version == "" {
+			return nil
+		}
+		res, err := m.client.ExecCapture(ctx, api.ID, "", []string{accountHelper, "ready"})
+		if err != nil {
+			return err
+		}
+		if res.ExitCode == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("SFTP accounts did not become ready: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 // capsOutdated reports whether the existing global SFTP container predates the
@@ -153,21 +245,40 @@ func (m *Manager) capsOutdated(ctx context.Context) bool {
 // and read-only over SFTP while backups/import stays writable by the site.
 // backups/local holds the restic repo, so the SFTP user must never be able to
 // rename or replace entries directly inside backups.
-func backupsCmds(siteName string, uid int) [][]string {
+func backupsCmds(siteName string, uid int, apiVersion string) [][]string {
 	backups := "/home/" + siteName + "/backups"
 	return [][]string{
 		{"chown", "0:0", backups},
 		{"chmod", "0755", backups},
 		{"mkdir", "-p", backups + "/import"},
 		{"chown", fmt.Sprintf("%d:%d", uid, uid), backups + "/import"},
-		{"chmod", "2775", backups + "/import"},
+		siteDirModeCmd(backups+"/import", uid, apiVersion),
 	}
+}
+
+func siteDirModeCmd(path string, uid int, apiVersion string) []string {
+	chmod := []string{"chmod", "2775", path}
+	if apiVersion == "1" {
+		// Changing to the directory owner preserves setgid with the existing capabilities.
+		id := fmt.Sprint(uid)
+		return append([]string{"setpriv", "--reuid", id, "--regid", id, "--clear-groups", "--"}, chmod...)
+	}
+	return chmod
 }
 
 // assertImportDirs re-applies backupsCmds for every site with SFTP credentials
 // so existing sites get a writable import drop dir
 func (m *Manager) assertImportDirs(ctx context.Context) {
 	if m.db == nil {
+		return
+	}
+
+	api, err := m.accountAPI(ctx)
+	if err != nil {
+		logger.Warn("SFTP: inspect for import directories: %v", err)
+		return
+	}
+	if !api.Running {
 		return
 	}
 
@@ -182,8 +293,8 @@ func (m *Manager) assertImportDirs(ctx context.Context) {
 		if _, err := os.Stat(m.appPath + "/sites/" + c.Username + "/backups"); err != nil {
 			continue
 		}
-		for _, cmd := range backupsCmds(c.Username, c.UID) {
-			if err := m.exec(ctx, cmd); err != nil {
+		for _, cmd := range backupsCmds(c.Username, c.UID, api.Version) {
+			if err := m.execAt(ctx, api.ID, cmd); err != nil {
 				logger.Warn("SFTP: import dir exec %v: %v", cmd, err)
 			}
 		}
@@ -192,8 +303,8 @@ func (m *Manager) assertImportDirs(ctx context.Context) {
 
 // setPassword sets a user's password inside the running SFTP container, piping
 // the credential in on stdin so it never appears in argv or in a shell string
-func (m *Manager) setPassword(ctx context.Context, siteName, password string) error {
-	res, err := m.client.ExecStream(ctx, GlobalContainerName, "", []string{"chpasswd"}, strings.NewReader(siteName+":"+password+"\n"))
+func (m *Manager) setPassword(ctx context.Context, container, siteName, password string) error {
+	res, err := m.client.ExecStream(ctx, container, "", []string{"chpasswd"}, strings.NewReader(siteName+":"+password+"\n"))
 	if err != nil {
 		return err
 	}
@@ -203,42 +314,53 @@ func (m *Manager) setPassword(ctx context.Context, siteName, password string) er
 	return nil
 }
 
-// AddUser adds a user to the running SFTP container with zero downtime
+// AddUser adds a user to the running SFTP container with zero downtime.
 func (m *Manager) AddUser(ctx context.Context, siteName, password string, uid int) error {
 	m.usersMu.Lock()
 	defer m.usersMu.Unlock()
+	return m.addUser(ctx, siteName, password, uid)
+}
 
-	// persist the user to users.conf first so it survives container restarts
-	if err := m.appendUsersConf(siteName, password, uid); err != nil {
-		logger.Error("failed to append user %s to users.conf: %v", siteName, err)
+func (m *Manager) addUser(ctx context.Context, siteName, password string, uid int) error {
+	if !siteAccountName.MatchString(siteName) || !validPasswordRecord(password) || uid <= UIDBase() {
+		return fmt.Errorf("invalid SFTP account record")
+	}
+	api, err := m.accountAPI(ctx)
+	if err != nil {
 		return err
 	}
-
-	// if the container isn't running yet, users.conf is enough — it will be read on next start
-	exists, _ := m.client.ContainerExists(ctx, GlobalContainerName)
-	if !exists {
-		logger.Debug("SFTP container not running, user %s will be added on next start", siteName)
+	if err := m.checkAccountReady(ctx, api); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(m.appPath+"/sftp", 0750); err != nil {
+		return err
+	}
+	path := m.appPath + "/sftp/users.conf"
+	previous, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	// Preserve the inode of the bind-mounted manifest and restore its contents on failure.
+	record := fmt.Sprintf("%s:%s:%d", siteName, password, uid)
+	data := strings.Join(append(withoutUser(string(previous), siteName), record), "\n") + "\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		return errors.Join(err, os.WriteFile(path, previous, 0600))
+	}
+	if !api.Running {
 		return nil
 	}
 
-	// apply the user to the running container via exec — no restart needed
-	gid := uid
-
-	// account creation must succeed — a partial user is an unusable login
-	for _, cmd := range [][]string{
-		{"addgroup", "-g", fmt.Sprintf("%d", gid), fmt.Sprintf("sftp-%s", siteName)},
-		{"adduser", "-D", "-u", fmt.Sprintf("%d", uid), "-G", "sftpusers", "-h", "/home/" + siteName, "-s", "/usr/lib/openssh/sftp-server", siteName},
-	} {
-		if err := m.exec(ctx, cmd); err != nil {
-			logger.Error("sftp AddUser exec %v failed: %v", cmd, err)
-			return fmt.Errorf("sftp add user %s: %w", siteName, err)
+	if api.Version == "1" {
+		res, execErr := m.client.ExecStream(ctx, api.ID, "", []string{accountHelper, "provision", siteName, fmt.Sprint(uid)}, strings.NewReader(password+"\n"))
+		err = execErr
+		if err == nil && res.ExitCode != 0 {
+			err = fmt.Errorf("SFTP provisioning for %s exited %d", siteName, res.ExitCode)
 		}
+	} else {
+		err = m.addAlpineUser(ctx, api.ID, siteName, password, uid)
 	}
-
-	// set the password over stdin rather than through the shell
-	if err := m.setPassword(ctx, siteName, password); err != nil {
-		logger.Error("failed to set password for SFTP user %s: %v", siteName, err)
-		return err
+	if err != nil {
+		return errors.Join(err, os.WriteFile(path, previous, 0600))
 	}
 
 	// ownership fixups — the site directories may not be scaffolded yet, so
@@ -252,9 +374,9 @@ func (m *Manager) AddUser(ctx context.Context, siteName, password string, uid in
 		{"chown", "-R", fmt.Sprintf("%d:%d", uid, uid), "/home/" + siteName + "/php-fpm"},
 		{"chown", "-R", fmt.Sprintf("%d:%d", uid, uid), "/home/" + siteName + "/redis"},
 		{"chown", "-R", fmt.Sprintf("%d:%d", uid, uid), "/home/" + siteName + "/db"},
-		{"chmod", "2775", "/home/" + siteName + "/html"},
-	}, backupsCmds(siteName, uid)...) {
-		if err := m.exec(ctx, cmd); err != nil {
+		siteDirModeCmd("/home/"+siteName+"/html", uid, api.Version),
+	}, backupsCmds(siteName, uid, api.Version)...) {
+		if err := m.execAt(ctx, api.ID, cmd); err != nil {
 			logger.Warn("sftp AddUser exec %v: %v", cmd, err)
 		}
 	}
@@ -263,36 +385,142 @@ func (m *Manager) AddUser(ctx context.Context, siteName, password string, uid in
 	return nil
 }
 
-// RemoveUser removes a user from the running SFTP container with zero downtime
+func (m *Manager) checkAccountReady(ctx context.Context, api containerAccountAPI) error {
+	if api.Running && api.Version == "1" {
+		return m.execAt(ctx, api.ID, []string{accountHelper, "ready"})
+	}
+	return nil
+}
+
+// addAlpineUser preserves compatibility while an old image is still running.
+func (m *Manager) addAlpineUser(ctx context.Context, container, name, password string, uid int) error {
+	// The dedicated group is primary and sftpusers is supplementary, as at startup.
+	const provision = `
+set -eu
+name=$1
+uid=$2
+group=sftp-$name
+created_user=
+created_group=
+rollback() {
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        [ -z "$created_user" ] || deluser "$name" || true
+        [ -z "$created_group" ] || delgroup "$group" || true
+    fi
+}
+trap rollback EXIT
+group_record=$(awk -F: -v group="$group" '$1 == group { print }' /etc/group)
+if [ -n "$group_record" ]; then
+    [ "$(printf '%s\n' "$group_record" | cut -d: -f3)" = "$uid" ]
+else
+    addgroup -g "$uid" "$group"
+    created_group=1
+fi
+record=$(awk -F: -v name="$name" '"x" $1 == "x" name { print }' /etc/passwd)
+if [ -n "$record" ]; then
+    [ "$(printf '%s\n' "$record" | cut -d: -f3,6,7)" = "$uid:/home/$name:/usr/lib/openssh/sftp-server" ]
+    primary=$(printf '%s\n' "$record" | cut -d: -f4)
+    shared=$(awk -F: '$1 == "sftpusers" { print $3 }' /etc/group)
+    [ "$primary" = "$uid" ] || [ "$primary" = "$shared" ]
+    usermod -g "$group" -G sftpusers "$name"
+else
+    adduser -D -H -u "$uid" -G "$group" -h "/home/$name" -s /usr/lib/openssh/sftp-server "$name"
+    created_user=1
+    adduser "$name" sftpusers
+fi
+chpasswd
+`
+	res, err := m.client.ExecStream(ctx, container, "", []string{"sh", "-c", provision, "sftp-account", name, fmt.Sprint(uid)}, strings.NewReader(name+":"+password+"\n"))
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("Alpine SFTP provisioning for %s exited %d", name, res.ExitCode)
+	}
+	return nil
+}
+
+// RemoveUser removes a user from the running SFTP container with zero downtime.
 func (m *Manager) RemoveUser(ctx context.Context, siteName string) error {
 	m.usersMu.Lock()
 	defer m.usersMu.Unlock()
+	return m.removeUser(ctx, siteName)
+}
 
-	// remove from users.conf first so the user does not come back on restart
-	if err := m.removeFromUsersConf(siteName); err != nil {
-		logger.Error("failed to remove user %s from users.conf: %v", siteName, err)
+func (m *Manager) removeUser(ctx context.Context, siteName string) error {
+	if !siteAccountName.MatchString(siteName) {
+		return fmt.Errorf("invalid SFTP account name")
+	}
+	api, err := m.accountAPI(ctx)
+	if err != nil {
 		return err
 	}
-
-	// if the container isn't running, nothing further to do
-	exists, _ := m.client.ContainerExists(ctx, GlobalContainerName)
-	if !exists {
-		logger.Debug("SFTP container not running, user %s removed from users.conf only", siteName)
+	if err := m.checkAccountReady(ctx, api); err != nil {
+		return err
+	}
+	// Remove the manifest entry so a stopped account cannot be restored from it.
+	if err := m.removeFromUsersConf(siteName); err != nil {
+		return err
+	}
+	if !api.Running {
 		return nil
 	}
-
-	// remove the user from the running container via exec — the per-site group
-	// is dropped with it so the gid is free for a re-add at the same uid
-	for _, cmd := range [][]string{
-		{"deluser", siteName},
-		{"delgroup", "sftp-" + siteName},
-	} {
-		if err := m.exec(ctx, cmd); err != nil {
-			logger.Warn("sftp RemoveUser exec %v: %v", cmd, err)
-		}
+	if api.Version == "1" {
+		return m.execAt(ctx, api.ID, []string{accountHelper, "remove", siteName})
 	}
 
-	logger.Debug("SFTP user removed: %s", siteName)
+	const remove = `
+set -eu
+name=$1
+record=$(awk -F: -v name="$name" '"x" $1 == "x" name { print }' /etc/passwd)
+if [ -n "$record" ]; then
+    [ "$(printf '%s\n' "$record" | cut -d: -f3)" -gt 3000 ]
+    [ "$(printf '%s\n' "$record" | cut -d: -f6,7)" = "/home/$name:/usr/lib/openssh/sftp-server" ]
+    deluser "$name"
+fi
+group_record=$(awk -F: -v group="sftp-$name" '$1 == group { print }' /etc/group)
+if [ -n "$group_record" ]; then
+    [ "$(printf '%s\n' "$group_record" | cut -d: -f3)" -gt 3000 ]
+    [ -z "$(printf '%s\n' "$group_record" | cut -d: -f4)" ]
+    delgroup "sftp-$name"
+fi
+`
+	return m.execAt(ctx, api.ID, []string{"sh", "-c", remove, "sftp-account", siteName})
+}
+
+// RenameUser moves the live account, manifest entry and stored identity together.
+func (m *Manager) RenameUser(ctx context.Context, siteID int64, oldName, newName string) error {
+	m.usersMu.Lock()
+	defer m.usersMu.Unlock()
+	if !siteAccountName.MatchString(oldName) || !siteAccountName.MatchString(newName) {
+		return fmt.Errorf("invalid SFTP account name")
+	}
+	cred, err := db.GetSFTPCredBySite(m.db, siteID)
+	if err != nil || cred == nil {
+		return err
+	}
+	if cred.Username != oldName {
+		return fmt.Errorf("SFTP credential no longer matches the site")
+	}
+
+	restore := func(cause error, removeNew bool) error {
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if removeNew {
+			cause = errors.Join(cause, m.removeUser(rollbackCtx, newName))
+		}
+		return errors.Join(cause, m.addUser(rollbackCtx, oldName, cred.Password, cred.UID))
+	}
+	if err := m.removeUser(ctx, oldName); err != nil {
+		return restore(err, false)
+	}
+	if err := m.addUser(ctx, newName, cred.Password, cred.UID); err != nil {
+		return restore(err, false)
+	}
+	if err := db.UpdateSFTPCredUsername(m.db, siteID, newName); err != nil {
+		return restore(err, true)
+	}
 	return nil
 }
 
@@ -309,21 +537,17 @@ func (m *Manager) RegeneratePassword(ctx context.Context, siteID int64, siteName
 	if cred == nil || cred.Username != siteName {
 		return fmt.Errorf("SFTP credential no longer matches the site")
 	}
-	exists, err := m.client.ContainerExists(ctx, GlobalContainerName)
+	if !siteAccountName.MatchString(siteName) || !validPasswordRecord(newPassword) {
+		return fmt.Errorf("invalid SFTP account record")
+	}
+	api, err := m.accountAPI(ctx)
 	if err != nil {
 		return err
 	}
-	var container struct {
-		State struct {
-			Running bool
-		}
+	running := api.Running
+	if err := m.checkAccountReady(ctx, api); err != nil {
+		return err
 	}
-	if exists {
-		if err := m.client.GetJSON(ctx, "/v4.0.0/libpod/containers/"+GlobalContainerName+"/json", &container); err != nil {
-			return err
-		}
-	}
-	running := container.State.Running
 	if err := m.reconcileUsersConf(); err != nil {
 		return err
 	}
@@ -337,13 +561,13 @@ func (m *Manager) RegeneratePassword(ctx context.Context, siteID int64, siteName
 		}
 		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		return errors.Join(cause, confErr, m.setPassword(rollbackCtx, siteName, cred.Password))
+		return errors.Join(cause, confErr, m.setPassword(rollbackCtx, api.ID, siteName, cred.Password))
 	}
 	if err := m.updateUsersConf(siteName, newPassword); err != nil {
 		return errors.Join(err, m.reconcileUsersConf())
 	}
 	if running {
-		if err := m.setPassword(ctx, siteName, newPassword); err != nil {
+		if err := m.setPassword(ctx, api.ID, siteName, newPassword); err != nil {
 			return rollback(err)
 		}
 	}
@@ -426,93 +650,40 @@ func (m *Manager) create(ctx context.Context) error {
 	return nil
 }
 
-// exec runs a command inside the running SFTP container and waits for it to
-// finish, returning an error when the command exits non-zero
-func (m *Manager) exec(ctx context.Context, cmd []string) error {
-
-	// create the exec instance inside the running container
-	spec := map[string]any{
-		"AttachStdout": true,
-		"AttachStderr": true,
-		"Detach":       false,
-		"Cmd":          cmd,
-	}
-	var execResp struct {
-		ID string `json:"Id"`
-	}
-	if err := m.client.PostJSON(ctx, "/v4.0.0/libpod/containers/"+GlobalContainerName+"/exec", spec, &execResp); err != nil {
-		logger.Error("failed to create exec instance")
+// execAt runs an account command without returning its output to callers.
+func (m *Manager) execAt(ctx context.Context, container string, cmd []string) error {
+	res, err := m.client.ExecCapture(ctx, container, "", cmd)
+	if err != nil {
 		return err
 	}
-
-	// start the exec instance and block until the command completes
-	if err := m.client.PostJSON(ctx, "/v4.0.0/libpod/exec/"+execResp.ID+"/start", map[string]any{"Detach": false}, nil); err != nil {
-		logger.Error("failed to start exec instance")
-		return err
+	if res.ExitCode != 0 {
+		return fmt.Errorf("SFTP command %s exited %d", cmd[0], res.ExitCode)
 	}
-
-	// inspect the finished exec instance for its exit code
-	var inspect struct {
-		ExitCode int  `json:"ExitCode"`
-		Running  bool `json:"Running"`
-	}
-	if err := m.client.GetJSON(ctx, "/v4.0.0/libpod/exec/"+execResp.ID+"/json", &inspect); err != nil {
-		logger.Error("failed to inspect exec instance")
-		return err
-	}
-	if inspect.ExitCode != 0 {
-		logger.Error("exec exited %d", inspect.ExitCode)
-		return fmt.Errorf("exec exited %d", inspect.ExitCode)
-	}
-
-	logger.Debug("exec completed in SFTP container")
 	return nil
 }
 
-// appendUsersConf appends a new user entry to the users.conf file
-func (m *Manager) appendUsersConf(username, password string, uid int) error {
-	f, err := os.OpenFile(m.appPath+"/sftp/users.conf", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		logger.Error("failed to open users.conf for append: %v", err)
-		return err
-	}
-	defer f.Close()
-
-	// format: username:password:uid
-	_, err = fmt.Fprintf(f, "%s:%s:%d\n", username, password, uid)
-	if err != nil {
-		logger.Error("failed to write user %s to users.conf: %v", username, err)
-	}
-	return err
-}
-
-// removeFromUsersConf removes a user entry from the users.conf file
-func (m *Manager) removeFromUsersConf(username string) error {
-	path := m.appPath + "/sftp/users.conf"
-
-	// read the current contents
-	data, err := os.ReadFile(path)
-	if err != nil {
-		logger.Error("failed to read users.conf for removal of %s: %v", username, err)
-		return err
-	}
-
-	// filter out the matching line and rewrite the file
+func withoutUser(data, username string) []string {
 	var kept []string
 	prefix := username + ":"
-	for _, l := range strings.Split(string(data), "\n") {
-		if l != "" && !strings.HasPrefix(l, prefix) {
-			kept = append(kept, l)
+	for _, line := range strings.Split(data, "\n") {
+		if line != "" && !strings.HasPrefix(line, prefix) {
+			kept = append(kept, line)
 		}
 	}
+	return kept
+}
 
-	if err := os.WriteFile(path, []byte(strings.Join(kept, "\n")+"\n"), 0600); err != nil {
-		logger.Error("failed to rewrite users.conf after removing %s: %v", username, err)
+// removeFromUsersConf removes a user entry from the bind-mounted manifest.
+func (m *Manager) removeFromUsersConf(username string) error {
+	path := m.appPath + "/sftp/users.conf"
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-
-	logger.Debug("removed user %s from users.conf", username)
-	return nil
+	return os.WriteFile(path, []byte(strings.Join(withoutUser(string(data), username), "\n")+"\n"), 0600)
 }
 
 // updateUsersConf replaces the password for an existing user entry in users.conf
@@ -566,7 +737,14 @@ func (m *Manager) reconcileUsersConf() error {
 
 	var b strings.Builder
 	b.WriteString("# podnest managed sftp users\n")
+	names := make(map[string]bool, len(creds))
+	uids := make(map[int]bool, len(creds))
 	for _, c := range creds {
+		if !siteAccountName.MatchString(c.Username) || !validPasswordRecord(c.Password) || c.UID <= UIDBase() ||
+			names[c.Username] || uids[c.UID] {
+			return fmt.Errorf("invalid or duplicate SFTP credential for site %d", c.SiteID)
+		}
+		names[c.Username], uids[c.UID] = true, true
 		fmt.Fprintf(&b, "%s:%s:%d\n", c.Username, c.Password, c.UID)
 	}
 

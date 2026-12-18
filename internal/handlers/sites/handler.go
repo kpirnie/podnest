@@ -68,6 +68,7 @@ type SitesProxy interface {
 type SFTPManager interface {
 	AddUser(ctx context.Context, siteName, password string, uid int) error
 	RemoveUser(ctx context.Context, siteName string) error
+	RenameUser(ctx context.Context, siteID int64, oldName, newName string) error
 }
 
 // Handler handles site CRUD, lifecycle, and clone API routes.
@@ -802,6 +803,18 @@ func (h *Handler) apiDeleteSite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Revoke SFTP access before deleting the pod or its credentials.
+	if modules.TypeModule(site.SiteType).HasPod() {
+		sftpCtx, sftpCancel := context.WithTimeout(bgCtx, time.Minute)
+		err := h.SFTP.RemoveUser(sftpCtx, site.Name)
+		sftpCancel()
+		if err != nil {
+			logger.Error("failed to remove SFTP user for site %s: %v", site.Name, err)
+			apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not remove SFTP access")
+			return
+		}
+	}
+
 	// stop the pod after the backup is complete
 	if modules.TypeModule(site.SiteType).HasPod() {
 		stopCtx, stopCancel := context.WithTimeout(bgCtx, 2*time.Minute)
@@ -811,20 +824,13 @@ func (h *Handler) apiDeleteSite(w http.ResponseWriter, r *http.Request) {
 		stopCancel()
 	}
 
-	// remove the pod and associated resources — each call gets its own deadline
-	// so a wedged podman or a hung deluser exec cannot stall the whole delete
+	// remove the pod and its associated resources within a bounded context
 	if modules.TypeModule(site.SiteType).HasPod() {
 		podCtx, podCancel := context.WithTimeout(bgCtx, 5*time.Minute)
 		if err := h.Podman.RemoveSitePod(podCtx, site.Name); err != nil {
 			logger.Warn("remove pod %s: %v", site.Name, err)
 		}
 		podCancel()
-
-		sftpCtx, sftpCancel := context.WithTimeout(bgCtx, 1*time.Minute)
-		if err := h.SFTP.RemoveUser(sftpCtx, site.Name); err != nil {
-			logger.Warn("failed to remove SFTP user for site %s: %v", site.Name, err)
-		}
-		sftpCancel()
 	}
 
 	// fetch all domains associated with the site for cache eviction and log any errors encountered during retrieval
@@ -1508,6 +1514,7 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	sftpRenamed := false
 	// unwinds every step that has already landed, in reverse
 	rollback := func(stage string, cause error) {
 		logger.Error("rename: %s failed for site %s: %v — rolling back", stage, oldName, cause)
@@ -1524,10 +1531,10 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 		if err := db.UpdateSite(h.DB, site); err != nil {
 			logger.Error("rename rollback: restore site record for %s: %v", oldName, err)
 		}
-		_ = h.SFTP.RemoveUser(bgCtx, newName)
-		if cred, err := db.GetSFTPCredBySite(h.DB, site.ID); err == nil && cred != nil {
-			_ = h.SFTP.AddUser(bgCtx, oldName, cred.Password, cred.UID)
-			_ = db.UpdateSFTPCredUsername(h.DB, site.ID, oldName)
+		if sftpRenamed {
+			if err := h.SFTP.RenameUser(bgCtx, site.ID, newName, oldName); err != nil {
+				logger.Error("rename rollback: restore SFTP account for %s: %v", oldName, err)
+			}
 		}
 		if err := h.createSitePod(bgCtx, site); err != nil {
 			logger.Error("rename rollback: rebuild pod for %s: %v", oldName, err)
@@ -1566,21 +1573,13 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// the SFTP account is named for the site and chrooted to its directory
-	if err := h.SFTP.RemoveUser(ctx, oldName); err != nil {
-		logger.Warn("rename: removing old SFTP user for site %s: %v", oldName, err)
+	// The SFTP account follows the site name and chroot directory.
+	if err := h.SFTP.RenameUser(ctx, site.ID, oldName, newName); err != nil {
+		rollback("sftp user", err)
+		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not move the SFTP user — rename rolled back")
+		return
 	}
-	cred, err := db.GetSFTPCredBySite(h.DB, site.ID)
-	if err == nil && cred != nil {
-		if err := h.SFTP.AddUser(ctx, newName, cred.Password, cred.UID); err != nil {
-			rollback("sftp user", err)
-			apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not move the SFTP user — rename rolled back")
-			return
-		}
-		if err := db.UpdateSFTPCredUsername(h.DB, site.ID, newName); err != nil {
-			logger.Warn("rename: updating SFTP cred username for site %d: %v", site.ID, err)
-		}
-	}
+	sftpRenamed = true
 
 	// commit the new name before the pod is built, since every name the pod
 	// derives comes from the record
@@ -1797,7 +1796,10 @@ func (h *Handler) apiSiteClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.SFTP.AddUser(r.Context(), clone.Name, sftpPass, sftpUID); err != nil {
-		logger.Warn("apiSiteClone: failed to add SFTP user for clone %d: %v", clone.ID, err)
+		logger.Error("apiSiteClone: failed to add SFTP user for clone %d: %v", clone.ID, err)
+		_ = db.DeleteSite(h.DB, clone.ID)
+		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not provision the cloned site's SFTP user")
+		return
 	}
 
 	// the SFTP user lives outside the site row's cascade — every failure from

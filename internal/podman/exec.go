@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 
 	"podnest/internal/logger"
 )
@@ -66,15 +67,20 @@ func (c *Client) ExecCapture(ctx context.Context, container, user string, cmd []
 
 	// inspect the exec instance to retrieve the exit code now that it has finished
 	var inspect struct {
-		ExitCode int `json:"ExitCode"`
+		ExitCode *int  `json:"ExitCode"`
+		Running  *bool `json:"Running"`
 	}
 	if err := c.get(ctx, "/v4.0.0/libpod/exec/"+execResp.ID+"/json", &inspect); err != nil {
 		logger.Error("ExecCapture: failed to inspect exec %s in %s: %v", execResp.ID, container, err)
 		return nil, err
 	}
 
-	logger.Debug("ExecCapture: exec %s in %s exited %d", execResp.ID, container, inspect.ExitCode)
-	return &ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: inspect.ExitCode}, nil
+	if inspect.ExitCode == nil || inspect.Running == nil || *inspect.Running {
+		return nil, fmt.Errorf("Podman exec %s has no completed exit status", execResp.ID)
+	}
+
+	logger.Debug("ExecCapture: exec %s in %s exited %d", execResp.ID, container, *inspect.ExitCode)
+	return &ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: *inspect.ExitCode}, nil
 }
 
 // demuxStream reads a Docker/Podman multiplexed attach stream and splits it into
@@ -174,18 +180,14 @@ func (c *Client) ExecStream(ctx context.Context, container, user string, cmd []s
 		return nil, err
 	}
 
-	// consume the HTTP response headers up to the blank line; the remainder of
-	// the buffered reader is the hijacked multiplexed output stream
+	// Do not send stdin until Podman has accepted the exec stream upgrade.
 	br := bufio.NewReader(conn)
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			logger.Error("ExecStream: failed to read response headers for exec %s: %v", execResp.ID, err)
-			return nil, err
-		}
-		if line == "\r\n" || line == "\n" {
-			break
-		}
+	response, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return nil, fmt.Errorf("read Podman exec response: %w", err)
+	}
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		return nil, fmt.Errorf("Podman exec stream returned HTTP %d", response.StatusCode)
 	}
 
 	// pipe stdin into the command, then half-close the write side so the command
@@ -211,15 +213,20 @@ func (c *Client) ExecStream(ctx context.Context, container, user string, cmd []s
 
 	// inspect the exec instance for the final exit code
 	var inspect struct {
-		ExitCode int `json:"ExitCode"`
+		ExitCode *int  `json:"ExitCode"`
+		Running  *bool `json:"Running"`
 	}
 	if err := c.get(ctx, "/v4.0.0/libpod/exec/"+execResp.ID+"/json", &inspect); err != nil {
 		logger.Error("ExecStream: failed to inspect exec %s in %s: %v", execResp.ID, container, err)
 		return nil, err
 	}
 
-	logger.Debug("ExecStream: exec %s in %s exited %d", execResp.ID, container, inspect.ExitCode)
-	return &ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: inspect.ExitCode}, nil
+	if inspect.ExitCode == nil || inspect.Running == nil || *inspect.Running {
+		return nil, fmt.Errorf("Podman exec %s has no completed exit status", execResp.ID)
+	}
+
+	logger.Debug("ExecStream: exec %s in %s exited %d", execResp.ID, container, *inspect.ExitCode)
+	return &ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: *inspect.ExitCode}, nil
 }
 
 // stderrCap bounds how much stderr is retained from a streaming exec for error
