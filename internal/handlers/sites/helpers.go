@@ -42,9 +42,6 @@ var wpDBUserPattern = regexp.MustCompile(`(define\(\s*['"]DB_USER['"]\s*,\s*)(['
 // wpDBNamePattern matches the DB_NAME define in a wp-config.php.
 var wpDBNamePattern = regexp.MustCompile(`(define\(\s*['"]DB_NAME['"]\s*,\s*)(['"])(?:[^'"]*)(['"])`)
 
-// errRenameDatabaseOccupied reports a destination schema that contains objects.
-var errRenameDatabaseOccupied = errors.New("destination database is not empty")
-
 // errRenameDatabaseRestore reports a failed attempt to restore the source schema.
 var errRenameDatabaseRestore = errors.New("could not restore source schema")
 
@@ -192,7 +189,7 @@ func (h *Handler) cloneDatabase(ctx context.Context, src, clone *models.Site) er
 // running DB container and drops the old schema. Base tables move with RENAME
 // TABLE; views and stored routines do not, so whatever is left behind is
 // dumped and replayed into the new schema before the drop.
-func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, newDB, dbUser, rootPass string) (err error) {
+func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, newDB, dbUser, rootPass string, replaceDestination bool) (err error) {
 
 	// the pod is still up under the old name at this point
 	dbContainer := podman.ContainerName(site.Name, "db")
@@ -225,17 +222,35 @@ func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, 
 		return err
 	}
 
-	// refuse to merge with an existing schema that contains objects
-	occupied, err := query(ctx, "SELECT EXISTS("+
-		"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA="+literal(newDB)+
-		" UNION ALL SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA="+literal(newDB)+
-		" UNION ALL SELECT 1 FROM information_schema.EVENTS WHERE EVENT_SCHEMA="+literal(newDB)+")")
+	// reject aliases of the source and MariaDB's system schemas before any DROP
+	if strings.EqualFold(oldDB, newDB) {
+		return fmt.Errorf("renameDatabase: source and destination database names must differ")
+	}
+	switch strings.ToLower(newDB) {
+	case "information_schema", "mysql", "performance_schema", "sys":
+		return fmt.Errorf("renameDatabase: cannot replace system database %s", newDB)
+	}
+	source, err := query(ctx, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME="+literal(oldDB))
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(occupied) != "0" {
-		return fmt.Errorf("%w: %s", errRenameDatabaseOccupied, newDB)
+	if strings.TrimSuffix(source, "\n") != oldDB {
+		return fmt.Errorf("renameDatabase: source database %s does not exist", oldDB)
 	}
+	if !replaceDestination {
+		// rollback can use an empty schema created by the old pod bootstrap
+		occupied, err := query(ctx, "SELECT EXISTS("+
+			"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA="+literal(newDB)+
+			" UNION ALL SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA="+literal(newDB)+
+			" UNION ALL SELECT 1 FROM information_schema.EVENTS WHERE EVENT_SCHEMA="+literal(newDB)+")")
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(occupied) != "0" {
+			return fmt.Errorf("renameDatabase: rollback destination database %s is not empty", newDB)
+		}
+	}
+
 	// an event can fire while both schemas exist, so leave it in the source
 	events, err := query(ctx, "SELECT EXISTS(SELECT 1 FROM information_schema.EVENTS WHERE EVENT_SCHEMA="+literal(oldDB)+")")
 	if err != nil {
@@ -244,17 +259,17 @@ func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, 
 	if strings.TrimSpace(events) != "0" {
 		return fmt.Errorf("renameDatabase: source database %s contains scheduled events", oldDB)
 	}
-	if err := run("CREATE DATABASE IF NOT EXISTS " + ident(newDB)); err != nil {
-		return err
-	}
-
 	// read table names as hex so names containing whitespace survive the client output
-	out, err := query(ctx, "SELECT HEX(TABLE_NAME) FROM information_schema.TABLES WHERE TABLE_SCHEMA="+literal(oldDB)+" AND TABLE_TYPE='BASE TABLE'")
+	tableList := func(schema string) string {
+		return "SELECT HEX(TABLE_NAME) FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA=" + literal(schema) + " AND TABLE_TYPE='BASE TABLE'"
+	}
+	out, err := query(ctx, tableList(oldDB))
 	if err != nil {
 		return err
 	}
+	tables := strings.Fields(out)
 	var moves, undoMoves []string
-	for _, line := range strings.Fields(out) {
+	for _, line := range tables {
 		name, err := hex.DecodeString(line)
 		if err != nil {
 			return fmt.Errorf("renameDatabase: decode table name: %w", err)
@@ -270,23 +285,41 @@ func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, 
 	grantNew := "GRANT ALL ON " + ident(newDB) + ".* TO " + user
 	revokeOld := "REVOKE ALL PRIVILEGES ON " + ident(oldDB) + ".* FROM " + user
 	revokeNew := "REVOKE ALL PRIVILEGES ON " + ident(newDB) + ".* FROM " + user
-	if len(moves) > 0 {
-		if err := run("RENAME TABLE " + strings.Join(moves, ", ")); err != nil {
+	// only the forward rename replaces an existing destination
+	create := "CREATE DATABASE IF NOT EXISTS " + ident(newDB)
+	if replaceDestination {
+		if err := run("DROP DATABASE IF EXISTS " + ident(newDB)); err != nil {
 			return err
 		}
+		create = "CREATE DATABASE " + ident(newDB)
+	}
+	if err := run(create); err != nil {
+		return err
 	}
 
-	// keep the original schema until the new objects and permissions are ready
-	newGranted, oldRevoked := false, false
+	// remove the replacement only after confirming the source still has its data
+	moveAttempted, tablesMoved, newGranted, oldRevoked, dropAttempted := false, false, false, false, false
 	defer func() {
 		if err == nil {
+			return
+		}
+		if dropAttempted {
+			// a failed DROP can have removed source objects before returning an error
+			err = errors.Join(err, fmt.Errorf("%w: source schema drop failed; kept %s for recovery", errRenameDatabaseRestore, newDB))
 			return
 		}
 		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		var undoErr error
-		if len(undoMoves) > 0 {
+		if tablesMoved {
 			_, undoErr = query(cleanup, "RENAME TABLE "+strings.Join(undoMoves, ", "))
+		} else if moveAttempted {
+			// a failed client call may have completed on the server
+			destinationTables, checkErr := query(cleanup, tableList(newDB))
+			undoErr = checkErr
+			if checkErr == nil && strings.TrimSpace(destinationTables) != "" {
+				_, undoErr = query(cleanup, "RENAME TABLE "+strings.Join(undoMoves, ", "))
+			}
 		}
 		if oldRevoked {
 			_, grantErr := query(cleanup, grantOld)
@@ -296,10 +329,21 @@ func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, 
 			_, revokeErr := query(cleanup, revokeNew)
 			undoErr = errors.Join(undoErr, revokeErr)
 		}
+		if undoErr == nil && replaceDestination {
+			_, undoErr = query(cleanup, "DROP DATABASE IF EXISTS "+ident(newDB))
+		}
 		if undoErr != nil {
 			err = errors.Join(err, fmt.Errorf("%w: %w", errRenameDatabaseRestore, undoErr))
 		}
 	}()
+
+	if len(moves) > 0 {
+		moveAttempted = true
+		if err := run("RENAME TABLE " + strings.Join(moves, ", ")); err != nil {
+			return err
+		}
+		tablesMoved = true
+	}
 
 	// whatever remains in the old schema is views and routines
 	var dumpStderr bytes.Buffer
@@ -341,6 +385,7 @@ func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, 
 		return err
 	}
 	oldRevoked = true
+	dropAttempted = true
 	if err := run("DROP DATABASE " + ident(oldDB)); err != nil {
 		return err
 	}
@@ -823,7 +868,7 @@ func (h *Handler) restoreRenameDatabase(ctx context.Context, site *models.Site, 
 	if err := containers.CreateMariaDB(ctx, client, cfg, podName); err != nil {
 		return err
 	}
-	return h.renameDatabase(ctx, site, from, to, cfg.DBUser, cfg.DBRootPass)
+	return h.renameDatabase(ctx, site, from, to, cfg.DBUser, cfg.DBRootPass, false)
 }
 
 // removeRenamePod verifies a failed removal before the database mount is moved.

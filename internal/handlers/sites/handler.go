@@ -1545,15 +1545,11 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 	if dbRenamed {
 		dbUser, _ := fileutil.ReadEnvValue(h.sitesBase(), oldName, "DB_USER")
 		dbRootPass, _ := fileutil.ReadEnvValue(h.sitesBase(), oldName, "DB_ROOT_PASS")
-		if err := h.renameDatabase(ctx, site, oldDB, newName, dbUser, dbRootPass); err != nil {
+		if err := h.renameDatabase(ctx, site, oldDB, newName, dbUser, dbRootPass, true); err != nil {
 			logger.Error("rename: database rename failed for site %s: %v", oldName, err)
 			if errors.Is(err, errRenameDatabaseRestore) {
 				_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusError)
 				apiutil.ErrorMsg(w, http.StatusInternalServerError, fmt.Sprintf("database rename failed — rollback incomplete; pre-rename backup ID: %d", backupID))
-				return
-			}
-			if errors.Is(err, errRenameDatabaseOccupied) {
-				apiutil.ErrorMsg(w, http.StatusConflict, "destination database is not empty — rename aborted")
 				return
 			}
 			apiutil.ErrorMsg(w, http.StatusInternalServerError, "database rename failed — rename aborted")
