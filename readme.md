@@ -153,7 +153,7 @@ Once running, the UI is available at: `http://your-host:9000`
 | `pdnctl update` | Self-update the `pdnctl` binary, then pull the newest image on the current channel and restart |
 | `pdnctl update --version <latest\|rc\|beta\|vX.Y.Z>` | Switch channels or pin to a specific release — future updates retain the selected tag |
 | `pdnctl pull-images` | Pull updated versions of every image already on the host |
-| `pdnctl upgrade` | Verify `~/.pn.env` and ensure the service unit loads it, run `update`, pull all images, recreate every site pod on the fresh images, then clean up any exited PodNest scanner container with the disposable label |
+| `pdnctl upgrade` | Verify `~/.pn.env` and ensure the service unit loads it, run `update`, refresh the images required by site pods and global services, recreate every site pod, then clean up any exited PodNest scanner container with the disposable label |
 | `pdnctl start` / `pdnctl stop` / `pdnctl restart` | Control the PodNest service |
 | `pdnctl status` | Show the install summary and service status |
 | `pdnctl images` | Show the current Podman images |

@@ -74,7 +74,29 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not list sites")
 		return
 	}
+	varnish, err := db.GetAllConfigsByType(s.cfg.DB, models.ConfigVarnish)
+	if err != nil {
+		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not load site image requirements")
+		return
+	}
+	refreshGlobals := r.URL.Query().Get("refresh-globals") == "true"
+	var refs []string
+	if refreshGlobals {
+		refs = append(refs, models.ImgSFTP, models.ImgFail2Ban)
+	}
+	for _, site := range all {
+		if modules.TypeModule(site.SiteType).HasPod() {
+			refs = append(refs, modules.SiteImages(site, varnish[site.ID])...)
+		}
+	}
+	prepared, err := s.podman.PrepareImages(s.ctx, refs)
+	if err != nil {
+		logger.Error("recreate: prepare images: %v", err)
+		apiutil.ErrorMsg(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
 	handler := s.siteHandler()
+	handler.PreparedImages = prepared
 	results := make([]RecreateResult, 0, len(all))
 	failed := false
 	for _, site := range all {
@@ -100,8 +122,8 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 		apiutil.ErrorMsg(w, http.StatusServiceUnavailable, "PodNest stopped during site recreation")
 		return
 	}
-	if !failed && r.URL.Query().Get("refresh-globals") == "true" {
-		if err := s.refreshGlobalImages(); err != nil {
+	if !failed && refreshGlobals {
+		if err := s.refreshGlobalImages(prepared[models.ImgSFTP], prepared[models.ImgFail2Ban]); err != nil {
 			logger.Error("upgrade globals: %v", err)
 			apiutil.ErrorMsg(w, http.StatusServiceUnavailable, err.Error())
 			return
@@ -119,19 +141,11 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 	apiutil.JSON(w, http.StatusOK, results)
 }
 
-func (s *Server) refreshGlobalImages() error {
+func (s *Server) refreshGlobalImages(sftpImage, fail2banImage string) error {
 	s.globalServicesMu.Lock()
 	defer s.globalServicesMu.Unlock()
 	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
 	defer cancel()
-	sftpImage, err := s.podman.LocalImageID(ctx, models.ImgSFTP)
-	if err != nil {
-		return err
-	}
-	fail2banImage, err := s.podman.LocalImageID(ctx, models.ImgFail2Ban)
-	if err != nil {
-		return err
-	}
 	if err := s.sftp.RefreshImage(ctx, sftpImage); err != nil {
 		return fmt.Errorf("refresh SFTP: %w", err)
 	}

@@ -7,6 +7,7 @@ package podman
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -19,17 +20,6 @@ func imageID(raw string) (string, error) {
 		return "", fmt.Errorf("missing or invalid Podman image ID")
 	}
 	return id, nil
-}
-
-// LocalImageID resolves a local image reference to its immutable image ID.
-func (c *Client) LocalImageID(ctx context.Context, ref string) (string, error) {
-	var image struct {
-		ID string `json:"Id"`
-	}
-	if err := c.get(ctx, "/v4.0.0/libpod/images/"+url.PathEscape(ref)+"/json", &image); err != nil {
-		return "", fmt.Errorf("inspect local image %s: %w", ref, err)
-	}
-	return imageID(image.ID)
 }
 
 // GlobalReplacement identifies a managed standalone container and reports whether
@@ -82,4 +72,29 @@ func (c *Client) GlobalReplacement(ctx context.Context, spec ContainerSpec) (id 
 		replace = replace || current.Config.Labels[key] != value
 	}
 	return current.ID, replace, nil
+}
+
+// PrepareImages refreshes each distinct reference and records its local image ID.
+func (c *Client) PrepareImages(ctx context.Context, refs []string) (map[string]string, error) {
+	prepared := make(map[string]string, len(refs))
+	var failures error
+	for _, ref := range refs {
+		if _, seen := prepared[ref]; seen {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(failures, err)
+		}
+		prepared[ref] = ""
+		id, err := c.pullImageID(ctx, ref)
+		if err != nil {
+			failures = errors.Join(failures, err)
+			continue
+		}
+		prepared[ref] = id
+	}
+	if failures != nil {
+		return nil, failures
+	}
+	return prepared, nil
 }

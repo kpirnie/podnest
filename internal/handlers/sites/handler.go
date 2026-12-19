@@ -44,7 +44,6 @@ type SitesPodman interface {
 	StopPod(ctx context.Context, name string) error
 	RemoveSitePod(ctx context.Context, siteName string) error
 	InspectPod(ctx context.Context, name string) (*podman.PodInspect, error)
-	PullImage(ctx context.Context, image string) error
 	SiteStatus(ctx context.Context, siteName string) (*podman.PodInspect, error)
 	FlushPHPCache(ctx context.Context, containerName string) error
 	FlushRedisCache(ctx context.Context, containerName, password string) error
@@ -73,17 +72,18 @@ type SFTPManager interface {
 
 // Handler handles site CRUD, lifecycle, and clone API routes.
 type Handler struct {
-	DB           *sql.DB
-	AppPath      string
-	HostAppPath  string
-	PodmanSock   string
-	Podman       SitesPodman
-	Proxy        SitesProxy
-	SFTP         SFTPManager
-	PodmanClient *podman.Client
-	Backup       *backup.Manager
-	WPUpdate     *wpupdate.Manager
-	StartupReady func() bool
+	DB             *sql.DB
+	AppPath        string
+	HostAppPath    string
+	PodmanSock     string
+	Podman         SitesPodman
+	Proxy          SitesProxy
+	SFTP           SFTPManager
+	PodmanClient   *podman.Client
+	Backup         *backup.Manager
+	WPUpdate       *wpupdate.Manager
+	StartupReady   func() bool
+	PreparedImages map[string]string
 }
 
 // errPodNotRunning reports a recreated pod that never reached a running state.
@@ -1192,14 +1192,30 @@ func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWo
 	}
 	bgCtx := ctx
 
-	// pull fresh images — skips if already up to date
-	pullCtx, pullCancel := context.WithTimeout(bgCtx, 45*time.Minute)
-	for _, img := range modules.TypeModule(site.SiteType).Images(site) {
-		if err := h.Podman.PullImage(pullCtx, img); err != nil {
-			logger.Warn("recreate: failed to pull image %s for site %d: %v", img, site.ID, err)
+	allConfigs, err := db.GetAllConfigsBySite(h.DB, site.ID)
+	if err != nil {
+		return "", fmt.Errorf("load site configuration for recreation: %w", err)
+	}
+	varnishKV := allConfigs[models.ConfigVarnish]
+	imageSite := *site
+	if site.SiteType == models.SiteTypeWordPress && installWordPress != nil && !*installWordPress {
+		imageSite.SiteType = models.SiteTypePHP
+	}
+	refs := modules.SiteImages(&imageSite, varnishKV)
+	prepared := h.PreparedImages
+	if prepared == nil {
+		pullCtx, cancel := context.WithTimeout(ctx, 45*time.Minute)
+		defer cancel()
+		prepared, err = h.PodmanClient.PrepareImages(pullCtx, refs)
+		if err != nil {
+			return "", err
 		}
 	}
-	pullCancel()
+	for _, ref := range refs {
+		if prepared[ref] == "" {
+			return "", fmt.Errorf("site %s now requires image %s, which was not prepared", site.Name, ref)
+		}
+	}
 
 	// if the site type is WordPress and the request specifies not to install WordPress, clear the html directory and update the site type to PHP
 	if site.SiteType == models.SiteTypeWordPress && installWordPress != nil && !*installWordPress {
@@ -1258,7 +1274,6 @@ func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWo
 	}
 
 	// fetch the Varnish configuration for the site from the database, and if not present, seed default values and write the VCL file
-	varnishKV, _ := db.GetConfigsBySiteAndType(h.DB, site.ID, models.ConfigVarnish)
 	var varnishCfgJSON string
 	if len(varnishKV) > 0 {
 		vb, _ := json.Marshal(varnishKV)
@@ -1266,6 +1281,7 @@ func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWo
 	} else {
 		defaults, _ := config.DefaultsForType(models.ConfigVarnish)
 		_ = db.SetConfigs(h.DB, site.ID, models.ConfigVarnish, defaults)
+		allConfigs[models.ConfigVarnish] = defaults
 		vb, _ := json.Marshal(defaults)
 		varnishCfgJSON = string(vb)
 		logger.Debug("seeded default varnish config for pre-existing site %d", site.ID)
@@ -1284,12 +1300,6 @@ func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWo
 		}
 	}
 
-	// fetch all configuration key-value pairs for the site from the database to be used in pod recreation
-	allConfigs, err := db.GetAllConfigsBySite(h.DB, site.ID)
-	if err != nil {
-		revertDBUser()
-		return "", fmt.Errorf("load site configuration for recreation: %w", err)
-	}
 	rm := modules.TypeModule(site.SiteType)
 
 	// re-render nginx from the stored config so template changes reach existing sites
@@ -1319,7 +1329,7 @@ func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWo
 	}
 
 	// create the pod
-	if err := rm.Create(podCtx, &modules.PodmanClientAdapter{Client: h.PodmanClient}, modules.PodConfig{
+	if err := rm.Create(podCtx, &modules.PodmanClientAdapter{Client: h.PodmanClient, PreparedImages: prepared}, modules.PodConfig{
 		Site:        site,
 		SiteUID:     siteUID,
 		SiteDir:     hostSiteDir,

@@ -154,14 +154,6 @@ type PodSummaryContainer struct {
 // too short for a cold pull of the base images
 const pullImageTimeout = 30 * time.Minute
 
-// shortDigest truncates a digest for logging without assuming its length
-func shortDigest(d string) string {
-	if len(d) > 12 {
-		return d[:12]
-	}
-	return d
-}
-
 // SetPublishHostIP sets the host address that newly created pods publish their
 // ports on. Must be called before any pod is created.
 func SetPublishHostIP(ip string) {
@@ -554,37 +546,16 @@ func (c *Client) CgroupControllers(ctx context.Context) ([]string, error) {
 	return info.Host.CgroupControllers, nil
 }
 
-// PullImage pulls a container image only if the local digest differs from the
-// remote registry digest — skipping unnecessary re-pulls when already up to date
+// PullImage refreshes the image using Podman's platform selection and layer reuse.
 func (c *Client) PullImage(ctx context.Context, image string) error {
+	_, err := c.pullImageID(ctx, image)
+	return err
+}
 
-	// fetch the local image digest if it exists
-	var localInspect []struct {
-		Digest string `json:"Digest"`
-	}
-	localDigest := ""
-	if err := c.GetJSON(ctx, "/v4.0.0/libpod/images/"+url.QueryEscape(image)+"/json", &localInspect); err == nil && len(localInspect) > 0 {
-		localDigest = localInspect[0].Digest
-	}
-
-	// fetch the remote manifest digest without pulling the full image
-	if localDigest != "" {
-		path := "/v4.0.0/libpod/manifests/" + url.QueryEscape(image) + "/json"
-		var remote struct {
-			Digest string `json:"Digest"`
-		}
-		if err := c.GetJSON(ctx, path, &remote); err == nil && remote.Digest != "" {
-			if remote.Digest == localDigest {
-				logger.Debug("image already up to date, skipping pull: %s", image)
-				return nil
-			}
-			logger.Debug("image digest changed (%s → %s), pulling: %s", shortDigest(localDigest), shortDigest(remote.Digest), image)
-		}
-	}
-
+func (c *Client) pullImageID(ctx context.Context, image string) (string, error) {
 	logger.Debug("pulling image: %s", image)
 
-	path := "/v4.0.0/libpod/images/pull?reference=" + url.QueryEscape(image) + "&quiet=true"
+	path := "/v4.0.0/libpod/images/pull?reference=" + url.QueryEscape(image) + "&quiet=true&policy=always"
 
 	// the pull runs on streamClient with its own deadline — c.http's 120s
 	// timeout covers the whole body and aborts large pulls mid-transfer
@@ -594,26 +565,26 @@ func (c *Client) PullImage(ctx context.Context, image string) error {
 	req, err := http.NewRequestWithContext(pullCtx, http.MethodPost, "http://d"+path, nil)
 	if err != nil {
 		logger.Error("failed to create request to pull image %s: %v", image, err)
-		return err
+		return "", err
 	}
 
 	resp, err := c.streamClient.Do(req)
 	if err != nil {
 		logger.Error("failed to pull image %s: %v", image, err)
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
 		io.Copy(io.Discard, resp.Body)
 		logger.Error("failed to pull image %s: status %d", image, resp.StatusCode)
-		return fmt.Errorf("failed to pull image %s: status %d", image, resp.StatusCode)
+		return "", fmt.Errorf("failed to pull image %s: status %d", image, resp.StatusCode)
 	}
 
 	// libpod answers 200 and reports auth, rate-limit, and manifest failures
 	// inside the streamed body, so the body decides whether the pull succeeded
 	dec := json.NewDecoder(resp.Body)
-	pulled := false
+	var pulledID string
 	for {
 		var report struct {
 			Error  string   `json:"error"`
@@ -625,23 +596,26 @@ func (c *Client) PullImage(ctx context.Context, image string) error {
 				break
 			}
 			logger.Error("failed to pull image %s: decoding pull report: %v", image, err)
-			return fmt.Errorf("failed to pull image %s: decoding pull report: %w", image, err)
+			return "", fmt.Errorf("failed to pull image %s: decoding pull report: %w", image, err)
 		}
 		if report.Error != "" {
 			logger.Error("failed to pull image %s: %s", image, report.Error)
-			return fmt.Errorf("failed to pull image %s: %s", image, report.Error)
+			return "", fmt.Errorf("failed to pull image %s: %s", image, report.Error)
 		}
-		if report.ID != "" || len(report.Images) > 0 {
-			pulled = true
+		if report.ID != "" {
+			pulledID = report.ID
+		} else if len(report.Images) == 1 {
+			pulledID = report.Images[0]
 		}
 	}
-	if !pulled {
-		logger.Error("failed to pull image %s: libpod reported no image", image)
-		return fmt.Errorf("failed to pull image %s: libpod reported no image", image)
+	id, err := imageID(pulledID)
+	if err != nil {
+		logger.Error("failed to pull image %s: %v", image, err)
+		return "", fmt.Errorf("failed to pull image %s: %w", image, err)
 	}
 
 	logger.Debug("pulled image: %s", image)
-	return nil
+	return id, nil
 }
 
 // StreamLogs streams container logs and writes them to the provided writer

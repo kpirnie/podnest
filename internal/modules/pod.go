@@ -16,14 +16,9 @@ import (
 // enabled for the site) and creates the site pod.
 func PullImagesAndCreatePod(ctx context.Context, client PodmanClient, cfg PodConfig, podName string, imgs []string) error {
 
-	for _, img := range imgs {
+	for _, img := range withVarnish(imgs, cfg.Configs[models.ConfigVarnish]) {
 		if err := client.PullImage(ctx, img); err != nil {
 			return fmt.Errorf("pull %s: %w", img, err)
-		}
-	}
-	if cfg.Configs[models.ConfigVarnish]["enabled"] == "true" {
-		if err := client.PullImage(ctx, models.ImgVarnish); err != nil {
-			return fmt.Errorf("pull varnish: %w", err)
 		}
 	}
 	if _, err := client.CreatePod(ctx, podName, cfg.Site); err != nil {
@@ -59,4 +54,16 @@ func SiteContainersRunning(site *models.Site, varnishEnabled bool, containers []
 		}
 	}
 	return true
+}
+
+// SiteImages lists the image references needed to provision a site's pod.
+func SiteImages(site *models.Site, varnish map[string]string) []string {
+	return withVarnish(TypeModule(site.SiteType).Images(site), varnish)
+}
+
+func withVarnish(images []string, varnish map[string]string) []string {
+	if varnish["enabled"] == "true" {
+		return append(append([]string(nil), images...), models.ImgVarnish)
+	}
+	return images
 }

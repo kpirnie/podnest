@@ -6,6 +6,7 @@ package modules
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 
 	"podnest/internal/models"
@@ -15,7 +16,8 @@ import (
 // PodmanClientAdapter wraps *podman.Client to satisfy PodmanClient.
 // The Client field is exposed for Phase 1 shims in type module stubs.
 type PodmanClientAdapter struct {
-	Client *podman.Client
+	Client         *podman.Client
+	PreparedImages map[string]string
 }
 
 // CreatePod delegates to the underlying podman client.
@@ -25,6 +27,10 @@ func (a *PodmanClientAdapter) CreatePod(ctx context.Context, name string, site *
 
 // CreateContainer translates modules.ContainerConfig to podman.ContainerSpec.
 func (a *PodmanClientAdapter) CreateContainer(ctx context.Context, cfg ContainerConfig) error {
+	image, err := a.imageReference(cfg.Image)
+	if err != nil {
+		return err
+	}
 	mounts := make([]podman.Mount, len(cfg.Mounts))
 	for i, m := range cfg.Mounts {
 		mounts[i] = podman.Mount{
@@ -37,7 +43,7 @@ func (a *PodmanClientAdapter) CreateContainer(ctx context.Context, cfg Container
 
 	spec := podman.ContainerSpec{
 		Name:       cfg.Name,
-		Image:      cfg.Image,
+		Image:      image,
 		Pod:        cfg.PodName,
 		Env:        cfg.Env,
 		Labels:     cfg.Labels,
@@ -55,7 +61,7 @@ func (a *PodmanClientAdapter) CreateContainer(ctx context.Context, cfg Container
 		Healthcheck: &podman.HealthcheckConfig{Test: []string{"NONE"}},
 	}
 
-	_, err := a.Client.CreateContainer(ctx, spec)
+	_, err = a.Client.CreateContainer(ctx, spec)
 	return err
 }
 
@@ -67,7 +73,11 @@ func (a *PodmanClientAdapter) ImageStartup(ctx context.Context, image string) ([
 			Cmd        []string `json:"Cmd"`
 		} `json:"Config"`
 	}
-	path := "/v4.0.0/libpod/images/" + url.PathEscape(image) + "/json"
+	ref, err := a.imageReference(image)
+	if err != nil {
+		return nil, nil, err
+	}
+	path := "/v4.0.0/libpod/images/" + url.PathEscape(ref) + "/json"
 	if err := a.Client.GetJSON(ctx, path, &inspect); err != nil {
 		return nil, nil, err
 	}
@@ -89,9 +99,23 @@ func (a *PodmanClientAdapter) RemoveContainer(ctx context.Context, name string) 
 	return a.Client.RemoveContainer(ctx, name)
 }
 
-// PullImage delegates to the underlying podman client.
+// PullImage refreshes the image unless it was already prepared for this operation.
 func (a *PodmanClientAdapter) PullImage(ctx context.Context, image string) error {
+	if a.PreparedImages != nil {
+		_, err := a.imageReference(image)
+		return err
+	}
 	return a.Client.PullImage(ctx, image)
+}
+
+func (a *PodmanClientAdapter) imageReference(ref string) (string, error) {
+	if a.PreparedImages == nil {
+		return ref, nil
+	}
+	if id := a.PreparedImages[ref]; id != "" {
+		return id, nil
+	}
+	return "", fmt.Errorf("image %s was not prepared for recreation", ref)
 }
 
 // RemovePod delegates to the underlying podman client.
