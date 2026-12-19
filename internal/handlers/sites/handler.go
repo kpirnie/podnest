@@ -1474,9 +1474,48 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(bgCtx, 30*time.Minute)
 	defer cancel()
 
+	// resolve paths before starting the pod or changing either database
+	oldDir, err := fileutil.SiteDir(h.sitesBase(), oldName)
+	if err != nil {
+		apiutil.ErrorMsg(w, http.StatusBadRequest, "invalid current site name — rename aborted")
+		return
+	}
+	newDir, err := fileutil.SiteDir(h.sitesBase(), newName)
+	if err != nil {
+		apiutil.ErrorMsg(w, http.StatusBadRequest, "invalid new site name — rename aborted")
+		return
+	}
+	if _, err := os.Lstat(newDir); !os.IsNotExist(err) {
+		if err != nil {
+			logger.Error("rename: check destination directory for site %s: %v", oldName, err)
+			apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not check destination directory — rename aborted")
+		} else {
+			apiutil.ErrorMsg(w, http.StatusConflict, "destination site directory already exists — rename aborted")
+		}
+		return
+	}
+	if exists, err := h.PodmanClient.PodExists(ctx, podman.PodName(newName)); err != nil {
+		logger.Error("rename: check destination pod for site %s: %v", oldName, err)
+		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not check destination pod — rename aborted")
+		return
+	} else if exists {
+		apiutil.ErrorMsg(w, http.StatusConflict, "destination site pod already exists — rename aborted")
+		return
+	}
+
 	// the database rename needs the pod up, so start it if it was stopped and
 	// remember to put it back the way it was found
 	wasRunning := site.SiteStatus == models.StatusRunning
+	restoreStopped := !wasRunning
+	defer func() {
+		if restoreStopped {
+			cleanup, cancel := context.WithTimeout(bgCtx, 2*time.Minute)
+			defer cancel()
+			if err := h.Podman.StopPod(cleanup, podman.PodName(site.Name)); err != nil {
+				logger.Warn("rename: stopping pod for site %s: %v", site.Name, err)
+			}
+		}
+	}()
 	if !wasRunning {
 		if err := h.Podman.StartPod(ctx, podman.PodName(oldName)); err != nil {
 			logger.Error("rename: failed to start pod for site %d: %v", site.ID, err)
@@ -1490,95 +1529,132 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// take a snapshot before anything moves; without it there is nothing to fall back on
-	if _, err := h.Backup.Backup(ctx, site, "pre-rename"); err != nil {
+	backupID, err := h.Backup.Backup(ctx, site, "pre-rename")
+	if err != nil {
 		logger.Error("rename: pre-rename backup failed for site %s: %v", oldName, err)
 		apiutil.ErrorMsg(w, http.StatusInternalServerError, "pre-rename backup failed — rename aborted")
 		return
 	}
 
 	// read the connection settings the rename has to carry across
-	oldDir, err := fileutil.SiteDir(h.sitesBase(), oldName)
-	if err != nil {
-		apiutil.ErrorMsg(w, http.StatusBadRequest, "invalid current site name — rename aborted")
-		return
-	}
-	newDir, err := fileutil.SiteDir(h.sitesBase(), newName)
-	if err != nil {
-		apiutil.ErrorMsg(w, http.StatusBadRequest, "invalid new site name — rename aborted")
-		return
-	}
 	oldDB, err := fileutil.ReadEnvValue(h.sitesBase(), oldName, "DB_NAME")
 	if err != nil || oldDB == "" {
 		oldDB = oldName
 	}
-	dbUser, _ := fileutil.ReadEnvValue(h.sitesBase(), oldName, "DB_USER")
-	dbRootPass, _ := fileutil.ReadEnvValue(h.sitesBase(), oldName, "DB_ROOT_PASS")
-	hasDB := modules.TypeModule(site.SiteType).HasDatabase()
-
-	// move the schema first — it is the only step that needs the old pod alive
-	if hasDB {
+	dbRenamed := modules.TypeModule(site.SiteType).HasDatabase() && oldDB != newName
+	if dbRenamed {
+		dbUser, _ := fileutil.ReadEnvValue(h.sitesBase(), oldName, "DB_USER")
+		dbRootPass, _ := fileutil.ReadEnvValue(h.sitesBase(), oldName, "DB_ROOT_PASS")
 		if err := h.renameDatabase(ctx, site, oldDB, newName, dbUser, dbRootPass); err != nil {
 			logger.Error("rename: database rename failed for site %s: %v", oldName, err)
+			if errors.Is(err, errRenameDatabaseRestore) {
+				_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusError)
+				apiutil.ErrorMsg(w, http.StatusInternalServerError, fmt.Sprintf("database rename failed — rollback incomplete; pre-rename backup ID: %d", backupID))
+				return
+			}
+			if errors.Is(err, errRenameDatabaseOccupied) {
+				apiutil.ErrorMsg(w, http.StatusConflict, "destination database is not empty — rename aborted")
+				return
+			}
 			apiutil.ErrorMsg(w, http.StatusInternalServerError, "database rename failed — rename aborted")
 			return
 		}
 	}
 
-	sftpRenamed := false
-	// unwinds every step that has already landed, in reverse
-	rollback := func(stage string, cause error) {
-		logger.Error("rename: %s failed for site %s: %v — rolling back", stage, oldName, cause)
-		_ = h.Podman.RemoveSitePod(bgCtx, newName)
-		_ = h.Podman.RemoveSitePod(bgCtx, oldName)
-		if _, err := os.Stat(newDir); err == nil {
-			if err := os.Rename(newDir, oldDir); err != nil {
-				logger.Error("rename rollback: restore site directory for %s: %v", oldName, err)
+	dirMoved, sftpRenamed, recordRenamed, newPodAttempted := false, false, false, false
+
+	// restore each completed step and keep the application down until its schema is back
+	restore := func(ctx context.Context) error {
+		if newPodAttempted {
+			if err := h.removeRenamePod(ctx, newName); err != nil {
+				return fmt.Errorf("remove renamed pod: %w", err)
 			}
 		}
-		_ = setEnvValue(oldDir+"/.env", "DB_NAME", oldDB)
-		_ = setWPConfigDBName(oldDir, oldDB)
+		if !dirMoved {
+			if err := h.removeRenamePod(ctx, oldName); err != nil {
+				return fmt.Errorf("remove old pod: %w", err)
+			}
+		}
+		if dirMoved {
+			if err := os.Rename(newDir, oldDir); err != nil {
+				return fmt.Errorf("restore site directory: %w", err)
+			}
+		}
 		site.Name = oldName
-		if err := db.UpdateSite(h.DB, site); err != nil {
-			logger.Error("rename rollback: restore site record for %s: %v", oldName, err)
+		if recordRenamed {
+			if err := db.UpdateSite(h.DB, site); err != nil {
+				site.Name = newName
+				return fmt.Errorf("restore site record: %w", err)
+			}
+		}
+		if dbRenamed {
+			if err := h.restoreRenameDatabase(ctx, site, newName, oldDB); err != nil {
+				return fmt.Errorf("restore database: %w", err)
+			}
+			if err := setEnvValue(oldDir+"/.env", "DB_NAME", oldDB); err != nil {
+				return fmt.Errorf("restore .env: %w", err)
+			}
+			if err := setWPConfigDBName(oldDir, oldDB); err != nil {
+				return fmt.Errorf("restore wp-config.php: %w", err)
+			}
 		}
 		if sftpRenamed {
-			if err := h.SFTP.RenameUser(bgCtx, site.ID, newName, oldName); err != nil {
-				logger.Error("rename rollback: restore SFTP account for %s: %v", oldName, err)
+			if err := h.SFTP.RenameUser(ctx, site.ID, newName, oldName); err != nil {
+				return fmt.Errorf("restore SFTP account: %w", err)
 			}
 		}
-		if err := h.createSitePod(bgCtx, site); err != nil {
-			logger.Error("rename rollback: rebuild pod for %s: %v", oldName, err)
+		if err := h.createSitePod(ctx, site); err != nil {
+			return fmt.Errorf("rebuild old pod: %w", err)
+		}
+		if !h.confirmPodRunning(ctx, site) {
+			return errPodNotRunning
+		}
+		status := models.StatusRunning
+		if !wasRunning {
+			if err := h.Podman.StopPod(ctx, podman.PodName(oldName)); err != nil {
+				return fmt.Errorf("stop restored pod: %w", err)
+			}
+			restoreStopped = false
+			status = models.StatusStopped
+		}
+		return db.UpdateSiteStatus(h.DB, site.ID, status)
+	}
+	rollback := func(stage string, cause error) {
+		logger.Error("rename: %s failed for site %s: %v — rolling back", stage, oldName, cause)
+		cleanup, cancel := context.WithTimeout(bgCtx, 30*time.Minute)
+		defer cancel()
+		if err := restore(cleanup); err != nil {
+			logger.Error("rename rollback: site %s: %v", oldName, err)
 			_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusError)
+			h.refreshSiteDomains(site)
+			apiutil.ErrorMsg(w, http.StatusInternalServerError, fmt.Sprintf("%s failed — rollback incomplete; pre-rename backup ID: %d", stage, backupID))
+			return
 		}
 		h.refreshSiteDomains(site)
+		apiutil.ErrorMsg(w, http.StatusInternalServerError, stage+" failed — rename rolled back")
 	}
 
-	// the schema is renamed but the pod still points at the old one, so it comes down now
-	_ = h.Podman.StopPod(ctx, podman.PodName(oldName))
-	if err := h.Podman.RemoveSitePod(ctx, oldName); err != nil {
-		logger.Warn("rename: removing old pod for site %s: %v", oldName, err)
+	// remove the old pod before moving its database files
+	if err := h.removeRenamePod(ctx, oldName); err != nil {
+		rollback("old pod removal", err)
+		return
 	}
 
 	// move the site directory, which carries html, db, configs, and the local restic repo
 	if err := os.Rename(oldDir, newDir); err != nil {
-		if hasDB {
-			_ = h.renameDatabase(ctx, site, newName, oldDB, dbUser, dbRootPass)
-		}
 		rollback("site directory move", err)
-		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not move the site directory — rename rolled back")
 		return
 	}
+	dirMoved = true
 
 	// repoint the on-disk connection settings at the renamed schema
-	if hasDB {
+	if dbRenamed {
 		if err := setEnvValue(newDir+"/.env", "DB_NAME", newName); err != nil {
 			rollback("env rewrite", err)
-			apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not rewrite the site's .env — rename rolled back")
 			return
 		}
 		if err := setWPConfigDBName(newDir, newName); err != nil {
 			rollback("wp-config rewrite", err)
-			apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not rewrite wp-config.php — rename rolled back")
 			return
 		}
 	}
@@ -1586,7 +1662,6 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 	// The SFTP account follows the site name and chroot directory.
 	if err := h.SFTP.RenameUser(ctx, site.ID, oldName, newName); err != nil {
 		rollback("sftp user", err)
-		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not move the SFTP user — rename rolled back")
 		return
 	}
 	sftpRenamed = true
@@ -1596,19 +1671,18 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 	site.Name = newName
 	if err := db.UpdateSite(h.DB, site); err != nil {
 		rollback("site record", err)
-		apiutil.Error(w, http.StatusInternalServerError, err)
 		return
 	}
+	recordRenamed = true
 
 	// stand the pod back up under the new name
+	newPodAttempted = true
 	if err := h.createSitePod(ctx, site); err != nil {
 		rollback("pod rebuild", err)
-		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not rebuild the pod — rename rolled back")
 		return
 	}
 	if !h.confirmPodRunning(ctx, site) {
-		rollback("pod startup", fmt.Errorf("pod did not reach running state"))
-		apiutil.ErrorMsg(w, http.StatusInternalServerError, "the renamed pod did not start — rename rolled back")
+		rollback("pod startup", errPodNotRunning)
 		return
 	}
 
@@ -1621,8 +1695,10 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 		site.SiteStatus = models.StatusRunning
 	} else {
 		if err := h.Podman.StopPod(ctx, podman.PodName(newName)); err != nil {
-			logger.Warn("rename: stopping pod for site %s: %v", newName, err)
+			rollback("stop renamed pod", err)
+			return
 		}
+		restoreStopped = false
 		_ = db.UpdateSiteStatus(h.DB, site.ID, models.StatusStopped)
 		site.SiteStatus = models.StatusStopped
 	}

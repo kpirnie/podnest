@@ -7,6 +7,8 @@ package sites
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"podnest/internal/logger"
 	"podnest/internal/models"
 	"podnest/internal/modules"
+	"podnest/internal/modules/containers"
 	"podnest/internal/podman"
 	"podnest/internal/sftp"
 	"regexp"
@@ -38,6 +41,12 @@ var wpDBUserPattern = regexp.MustCompile(`(define\(\s*['"]DB_USER['"]\s*,\s*)(['
 
 // wpDBNamePattern matches the DB_NAME define in a wp-config.php.
 var wpDBNamePattern = regexp.MustCompile(`(define\(\s*['"]DB_NAME['"]\s*,\s*)(['"])(?:[^'"]*)(['"])`)
+
+// errRenameDatabaseOccupied reports a destination schema that contains objects.
+var errRenameDatabaseOccupied = errors.New("destination database is not empty")
+
+// errRenameDatabaseRestore reports a failed attempt to restore the source schema.
+var errRenameDatabaseRestore = errors.New("could not restore source schema")
 
 // uidRange is one line of a user namespace uid_map.
 type uidRange struct {
@@ -183,75 +192,121 @@ func (h *Handler) cloneDatabase(ctx context.Context, src, clone *models.Site) er
 // running DB container and drops the old schema. Base tables move with RENAME
 // TABLE; views and stored routines do not, so whatever is left behind is
 // dumped and replayed into the new schema before the drop.
-func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, newDB, dbUser, rootPass string) error {
+func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, newDB, dbUser, rootPass string) (err error) {
 
 	// the pod is still up under the old name at this point
 	dbContainer := podman.ContainerName(site.Name, "db")
 	podEnv := append(os.Environ(), "CONTAINER_HOST=unix://"+h.PodmanSock, "TMPDIR=/var/tmp")
 
-	// quote an identifier for use in a statement
+	// quote identifiers and string values for use in statements
 	ident := func(s string) string {
 		return "`" + strings.ReplaceAll(s, "`", "``") + "`"
 	}
+	literal := func(s string) string {
+		return "'" + strings.NewReplacer(`\`, `\\`, "'", "''").Replace(s) + "'"
+	}
 
-	// run a statement batch in the site's DB container
-	run := func(sql string) error {
+	// run a statement in the site's DB container
+	query := func(ctx context.Context, sql string) (string, error) {
 		var stderr bytes.Buffer
 		cmd := exec.CommandContext(ctx, "podman", "exec", "-e", "MYSQL_PWD", dbContainer,
-			"mariadb", "-uroot", "-e", sql,
+			"mariadb", "-uroot", "-N", "-B", "-e", sql,
 		)
 		cmd.Env = append(podEnv[:len(podEnv):len(podEnv)], "MYSQL_PWD="+rootPass)
 		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("renameDatabase: mariadb: %w — %s", err, stderr.String())
+		out, err := cmd.Output()
+		if err != nil {
+			return "", fmt.Errorf("renameDatabase: mariadb: %w — %s", err, stderr.String())
 		}
-		return nil
+		return string(out), nil
 	}
-
-	// the target schema has to exist before anything can move into it
-	if err := run(fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", ident(newDB))); err != nil {
+	run := func(sql string) error {
+		_, err := query(ctx, sql)
 		return err
 	}
 
-	// list the base tables living in the old schema
-	var listStderr bytes.Buffer
-	listCmd := exec.CommandContext(ctx, "podman", "exec", "-e", "MYSQL_PWD", dbContainer,
-		"mariadb", "-uroot", "-N", "-B", "-e",
-		fmt.Sprintf(
-			"SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='%s' AND TABLE_TYPE='BASE TABLE'",
-			// backslash is an escape character in MariaDB's default mode, so
-			// doubling quotes alone would not survive a name containing one
-			strings.NewReplacer(`\`, `\\`, "'", "''").Replace(oldDB),
-		),
-	)
-	listCmd.Env = append(podEnv[:len(podEnv):len(podEnv)], "MYSQL_PWD="+rootPass)
-	listCmd.Stderr = &listStderr
-	out, err := listCmd.Output()
+	// refuse to merge with an existing schema that contains objects
+	occupied, err := query(ctx, "SELECT EXISTS("+
+		"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA="+literal(newDB)+
+		" UNION ALL SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA="+literal(newDB)+
+		" UNION ALL SELECT 1 FROM information_schema.EVENTS WHERE EVENT_SCHEMA="+literal(newDB)+")")
 	if err != nil {
-		return fmt.Errorf("renameDatabase: table list: %w — %s", err, listStderr.String())
+		return err
+	}
+	if strings.TrimSpace(occupied) != "0" {
+		return fmt.Errorf("%w: %s", errRenameDatabaseOccupied, newDB)
+	}
+	// an event can fire while both schemas exist, so leave it in the source
+	events, err := query(ctx, "SELECT EXISTS(SELECT 1 FROM information_schema.EVENTS WHERE EVENT_SCHEMA="+literal(oldDB)+")")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(events) != "0" {
+		return fmt.Errorf("renameDatabase: source database %s contains scheduled events", oldDB)
+	}
+	if err := run("CREATE DATABASE IF NOT EXISTS " + ident(newDB)); err != nil {
+		return err
 	}
 
-	// build a single RENAME TABLE covering every base table so the move is atomic
-	var moves []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line == "" {
-			continue
-		}
-		moves = append(moves, fmt.Sprintf("%s.%s TO %s.%s", ident(oldDB), ident(line), ident(newDB), ident(line)))
+	// read table names as hex so names containing whitespace survive the client output
+	out, err := query(ctx, "SELECT HEX(TABLE_NAME) FROM information_schema.TABLES WHERE TABLE_SCHEMA="+literal(oldDB)+" AND TABLE_TYPE='BASE TABLE'")
+	if err != nil {
+		return err
 	}
+	var moves, undoMoves []string
+	for _, line := range strings.Fields(out) {
+		name, err := hex.DecodeString(line)
+		if err != nil {
+			return fmt.Errorf("renameDatabase: decode table name: %w", err)
+		}
+		from := ident(oldDB) + "." + ident(string(name))
+		to := ident(newDB) + "." + ident(string(name))
+		moves = append(moves, from+" TO "+to)
+		undoMoves = append(undoMoves, to+" TO "+from)
+	}
+
+	user := literal(dbUser) + "@'%'"
+	grantOld := "GRANT ALL ON " + ident(oldDB) + ".* TO " + user
+	grantNew := "GRANT ALL ON " + ident(newDB) + ".* TO " + user
+	revokeOld := "REVOKE ALL PRIVILEGES ON " + ident(oldDB) + ".* FROM " + user
+	revokeNew := "REVOKE ALL PRIVILEGES ON " + ident(newDB) + ".* FROM " + user
 	if len(moves) > 0 {
 		if err := run("RENAME TABLE " + strings.Join(moves, ", ")); err != nil {
 			return err
 		}
 	}
 
-	// whatever remains in the old schema is views and routines — dump it
+	// keep the original schema until the new objects and permissions are ready
+	newGranted, oldRevoked := false, false
+	defer func() {
+		if err == nil {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		var undoErr error
+		if len(undoMoves) > 0 {
+			_, undoErr = query(cleanup, "RENAME TABLE "+strings.Join(undoMoves, ", "))
+		}
+		if oldRevoked {
+			_, grantErr := query(cleanup, grantOld)
+			undoErr = errors.Join(undoErr, grantErr)
+		}
+		if newGranted {
+			_, revokeErr := query(cleanup, revokeNew)
+			undoErr = errors.Join(undoErr, revokeErr)
+		}
+		if undoErr != nil {
+			err = errors.Join(err, fmt.Errorf("%w: %w", errRenameDatabaseRestore, undoErr))
+		}
+	}()
+
+	// whatever remains in the old schema is views and routines
 	var dumpStderr bytes.Buffer
 	dumpCmd := exec.CommandContext(ctx, "podman", "exec", "-e", "MYSQL_PWD", dbContainer,
 		"sh", "-c",
 		// the schema name is a positional arg, never interpolated into the script
-		`mysqldump -uroot --no-data --routines --skip-lock-tables "$1" 2>/dev/null || `+
-			`mariadb-dump -uroot --no-data --routines --skip-lock-tables "$1"`,
+		`dump=mariadb-dump; command -v "$dump" >/dev/null || dump=mysqldump; exec "$dump" -uroot --no-data --routines --skip-lock-tables -- "$1"`,
 		"sh",
 		oldDB,
 	)
@@ -259,7 +314,7 @@ func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, 
 	dumpCmd.Stderr = &dumpStderr
 	leftovers, err := dumpCmd.Output()
 	if err != nil {
-		return fmt.Errorf("renameDatabase: dump views/routines: %w — %s", err, dumpStderr.String())
+		return fmt.Errorf("renameDatabase: dump schema objects: %w — %s", err, dumpStderr.String())
 	}
 
 	// replay them into the new schema with the old schema qualifier swapped out
@@ -267,27 +322,29 @@ func (h *Handler) renameDatabase(ctx context.Context, site *models.Site, oldDB, 
 	if strings.Contains(replay, "CREATE") {
 		var loadStderr bytes.Buffer
 		loadCmd := exec.CommandContext(ctx, "podman", "exec", "-i", "-e", "MYSQL_PWD", dbContainer,
-			"mariadb", "-uroot", newDB,
+			"mariadb", "-uroot", "--", newDB,
 		)
 		loadCmd.Env = append(podEnv[:len(podEnv):len(podEnv)], "MYSQL_PWD="+rootPass)
 		loadCmd.Stdin = strings.NewReader(replay)
 		loadCmd.Stderr = &loadStderr
 		if err := loadCmd.Run(); err != nil {
-			return fmt.Errorf("renameDatabase: replay views/routines: %w — %s", err, loadStderr.String())
+			return fmt.Errorf("renameDatabase: replay schema objects: %w — %s", err, loadStderr.String())
 		}
 	}
 
-	// point the site's DB user at the new schema and drop the old one
-	if err := run(fmt.Sprintf(
-		"GRANT ALL ON %s.* TO '%s'@'%%'; REVOKE ALL PRIVILEGES ON %s.* FROM '%s'@'%%'; DROP DATABASE IF EXISTS %s; FLUSH PRIVILEGES;",
-		ident(newDB), strings.ReplaceAll(dbUser, "'", "''"),
-		ident(oldDB), strings.ReplaceAll(dbUser, "'", "''"),
-		ident(oldDB),
-	)); err != nil {
+	// point the site user at the new schema and drop the old schema last
+	if err := run(grantNew); err != nil {
+		return err
+	}
+	newGranted = true
+	if err := run(revokeOld); err != nil {
+		return err
+	}
+	oldRevoked = true
+	if err := run("DROP DATABASE " + ident(oldDB)); err != nil {
 		return err
 	}
 
-	// log success and return
 	logger.Debug("renameDatabase: '%s' → '%s' for site %s", oldDB, newDB, site.Name)
 	return nil
 }
@@ -716,29 +773,76 @@ func (h *Handler) maybeUpgradeMariaDB(ctx context.Context, site *models.Site) {
 // pod half of a recreate, factored out so a rename can stand the pod back up
 // under either name.
 func (h *Handler) createSitePod(ctx context.Context, site *models.Site) error {
-
-	// credentials live in the site's .env, which travels with the directory
-	hostSiteDir, err := fileutil.SiteDir(h.hostSitesBase(), site.Name)
+	cfg, err := h.renamePodConfig(site)
 	if err != nil {
 		return err
+	}
+	cfg.Configs, _ = db.GetAllConfigsBySite(h.DB, site.ID)
+	return modules.TypeModule(site.SiteType).Create(ctx, &modules.PodmanClientAdapter{Client: h.PodmanClient}, cfg)
+}
+
+// renamePodConfig resolves both the Podman mount path and the local site directory.
+func (h *Handler) renamePodConfig(site *models.Site) (modules.PodConfig, error) {
+	siteDir, err := fileutil.SiteDir(h.sitesBase(), site.Name)
+	if err != nil {
+		return modules.PodConfig{}, err
+	}
+	hostSiteDir, err := fileutil.SiteDir(h.hostSitesBase(), site.Name)
+	if err != nil {
+		return modules.PodConfig{}, err
 	}
 	dbUser, _ := fileutil.ReadEnvValue(h.sitesBase(), site.Name, "DB_USER")
 	dbPass, _ := fileutil.ReadEnvValue(h.sitesBase(), site.Name, "DB_PASS")
 	dbRootPass, _ := fileutil.ReadEnvValue(h.sitesBase(), site.Name, "DB_ROOT_PASS")
 	redisPass, _ := fileutil.ReadEnvValue(h.sitesBase(), site.Name, "REDIS_PASS")
 
-	// build the pod against the host-visible path
-	allConfigs, _ := db.GetAllConfigsBySite(h.DB, site.ID)
-	return modules.TypeModule(site.SiteType).Create(ctx, &modules.PodmanClientAdapter{Client: h.PodmanClient}, modules.PodConfig{
+	return modules.PodConfig{
 		Site:       site,
 		SiteUID:    sftp.UIDForSite(site.ID),
 		SiteDir:    hostSiteDir,
-		Configs:    allConfigs,
+		LocalDir:   siteDir,
 		DBUser:     dbUser,
 		DBPass:     dbPass,
 		DBRootPass: dbRootPass,
 		RedisPass:  redisPass,
-	})
+	}, nil
+}
+
+// restoreRenameDatabase starts just MariaDB in the old pod so the application
+// cannot connect to an empty schema while rollback is underway.
+func (h *Handler) restoreRenameDatabase(ctx context.Context, site *models.Site, from, to string) error {
+	cfg, err := h.renamePodConfig(site)
+	if err != nil {
+		return err
+	}
+	client := &modules.PodmanClientAdapter{Client: h.PodmanClient}
+	podName := podman.PodName(site.Name)
+	if _, err := client.CreatePod(ctx, podName, site); err != nil {
+		return err
+	}
+	if err := containers.CreateMariaDB(ctx, client, cfg, podName); err != nil {
+		return err
+	}
+	return h.renameDatabase(ctx, site, from, to, cfg.DBUser, cfg.DBRootPass)
+}
+
+// removeRenamePod verifies a failed removal before the database mount is moved.
+func (h *Handler) removeRenamePod(ctx context.Context, name string) error {
+	podName := podman.PodName(name)
+	exists, err := h.PodmanClient.PodExists(ctx, podName)
+	if err != nil || !exists {
+		return err
+	}
+	_ = h.Podman.StopPod(ctx, podName)
+	err = h.Podman.RemoveSitePod(ctx, name)
+	if err == nil {
+		return nil
+	}
+	exists, checkErr := h.PodmanClient.PodExists(ctx, podName)
+	if checkErr == nil && !exists {
+		return nil
+	}
+	return errors.Join(err, checkErr)
 }
 
 // refreshSiteDomains repoints the proxy's cached view of a site at its current
