@@ -196,8 +196,7 @@ func DetectHostAppPath(pc *podman.Client, appPath string) string {
 	return appPath
 }
 
-// DetectHostGateway uses the Podman API to find the bridge gateway for the
-// default podman network.
+// DetectHostGateway returns the address PodNest uses to reach published site ports.
 func DetectHostGateway(pc *podman.Client) string {
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -205,8 +204,28 @@ func DetectHostGateway(pc *podman.Client) string {
 		return "127.0.0.1"
 	}
 
-	for _, name := range []string{hostname, "podnest"} {
+	names := []string{hostname}
+	if hostname != "podnest" {
+		names = append(names, "podnest")
+	}
+
+	ctx := context.Background()
+	missing := 0
+	for _, name := range names {
+		exists, err := pc.ContainerExists(ctx, name)
+		if err != nil {
+			logger.Error("detectHostGateway: failed to look up container %s: %v", name, err)
+			continue
+		}
+		if !exists {
+			missing++
+			continue
+		}
+
 		var inspect struct {
+			HostConfig struct {
+				NetworkMode string `json:"NetworkMode"`
+			} `json:"HostConfig"`
 			NetworkSettings struct {
 				Networks map[string]struct {
 					Gateway string `json:"Gateway"`
@@ -214,7 +233,7 @@ func DetectHostGateway(pc *podman.Client) string {
 			} `json:"NetworkSettings"`
 		}
 
-		if err := pc.GetJSON(context.Background(),
+		if err := pc.GetJSON(ctx,
 			"/v4.0.0/libpod/containers/"+name+"/json",
 			&inspect,
 		); err != nil {
@@ -222,11 +241,26 @@ func DetectHostGateway(pc *podman.Client) string {
 			continue
 		}
 
+		if inspect.HostConfig.NetworkMode == "host" {
+			logger.Debug("detectHostGateway: container %s uses host networking, using 127.0.0.1", name)
+			return "127.0.0.1"
+		}
+
 		for netName, netInfo := range inspect.NetworkSettings.Networks {
 			if netInfo.Gateway != "" {
 				logger.Debug("detected host gateway %s from container network %s", netInfo.Gateway, netName)
 				return netInfo.Gateway
 			}
+		}
+	}
+
+	// The direct binary has no management container to inspect.
+	if missing == len(names) && os.Getenv("container") == "" {
+		_, podmanMarkerErr := os.Stat("/run/.containerenv")
+		_, dockerMarkerErr := os.Stat("/.dockerenv")
+		if os.IsNotExist(podmanMarkerErr) && os.IsNotExist(dockerMarkerErr) {
+			logger.Debug("detectHostGateway: running directly on the host, using 127.0.0.1")
+			return "127.0.0.1"
 		}
 	}
 
