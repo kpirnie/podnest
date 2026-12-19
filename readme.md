@@ -149,6 +149,8 @@ Once running, the UI is available at: `http://your-host:9000`
 | Command | Description |
 | --- | --- |
 | `pdnctl install --user <name> --version <latest\|rc\|beta\|vX.Y.Z>` | Fresh rootless setup under a dedicated user |
+| `pdnctl change-user --user <name>` | Move the rootless install, site data, and original key to a new or existing user. Replaces the target user's `sites/` and `.pn.env`, recreates site pods, and repairs ownership. |
+| `pdnctl change-user --user <name> --remove-old` | Move the install, then delete the previous user and their home after the move succeeds. |
 | `pdnctl recover` | Restore the latest S3 recovery point onto a fresh host. Use `--full` to complete site recovery in the CLI. |
 | `pdnctl update` | Self-update the `pdnctl` binary, then pull the newest image on the current channel and restart |
 | `pdnctl update --version <latest\|rc\|beta\|vX.Y.Z>` | Switch channels or pin to a specific release — future updates retain the selected tag |

@@ -97,13 +97,15 @@ func updatePanel() error {
 
 	// rewrite the image tag in the installed unit so the service runs the
 	// requested version, not whatever tag it was originally set up with
-	unit, err := os.ReadFile(s.UnitPath)
+	unit, err := userOut(s.User, s.UID, "cat", "--", s.UnitPath)
 	if err != nil {
-		return fmt.Errorf("unit file missing at %s: %w", s.UnitPath, err)
+		return fmt.Errorf("read unit file at %s: %w", s.UnitPath, err)
 	}
-	patched := imageTagRe.ReplaceAll(unit, []byte("ghcr.io/kpirnie/podnest:"+ver))
-	if err := os.WriteFile(s.UnitPath, patched, 0o644); err != nil {
-		return err
+	patched := imageTagRe.ReplaceAllString(unit, "ghcr.io/kpirnie/podnest:"+ver)
+	if patched != unit {
+		if err := writePodNestUserUnit(s, s.UnitPath, patched); err != nil {
+			return err
+		}
 	}
 
 	if err := userRun(s.User, s.UID, "podman", "pull", "ghcr.io/kpirnie/podnest:"+ver); err != nil {
