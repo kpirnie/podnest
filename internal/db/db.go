@@ -903,6 +903,11 @@ CREATE TABLE IF NOT EXISTS kppn_malware_findings (
 
 CREATE INDEX IF NOT EXISTS idx_malware_findings_scan ON kppn_malware_findings (scan_id);
 
+CREATE TABLE IF NOT EXISTS kppn_malware_deep_settings (
+    site_id INTEGER PRIMARY KEY REFERENCES kppn_sites(id) ON DELETE CASCADE,
+    config  TEXT    NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS kppn_nodes (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     name     TEXT    NOT NULL,

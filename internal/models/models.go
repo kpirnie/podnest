@@ -367,6 +367,18 @@ const (
 	MalwareScannerDeep     = "deep"
 )
 
+// DeepMalwareSettings holds a site's input scope, exclusions, and AI opt-in.
+type DeepMalwareSettings struct {
+	Filesystem    bool     `json:"filesystem"`
+	Database      bool     `json:"database"`
+	AccessLogs    bool     `json:"access_logs"`
+	ClamAV        bool     `json:"clamav"`
+	AI            bool     `json:"ai"`
+	ExcludePaths  []string `json:"exclude_paths"`
+	ExcludeTables []string `json:"exclude_tables"`
+	SEOSpamTerms  []string `json:"seo_spam_terms"`
+}
+
 // MalwareScan represents a single malware scan run against a site.
 type MalwareScan struct {
 	ID           int64             `json:"id"`
