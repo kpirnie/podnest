@@ -98,6 +98,8 @@ func (h *Handler) RegisterRoutes(api *http.ServeMux) {
 	api.Handle("PUT /settings/resources", admin(h.apiUpdateResourceSettings))
 	api.Handle("GET /settings/malware", admin(h.apiGetMalwareSettings))
 	api.Handle("PUT /settings/malware", admin(h.apiUpdateMalwareSettings))
+	api.Handle("GET /settings/malware/deep", admin(h.apiGetDeepMalwareSettings))
+	api.Handle("PUT /settings/malware/deep", admin(h.apiUpdateDeepMalwareSettings))
 }
 
 func (h *Handler) apiGetSettings(w http.ResponseWriter, r *http.Request) {
