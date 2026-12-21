@@ -432,7 +432,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
             <li>${renderConfigTab(id, 4, configs["4"])}</li>
             <li>${renderVarnishTab(id, configs["5"])}</li>
             <li>${renderLogsTab(id, site.SiteType)}</li>
-            <li>${renderSecurityPanel(id)}</li>
+            <li>${renderSecurityPanel(id, site.SiteType === 1)}</li>
             <li id="waf-tab-panel"></li>
             <li>${renderBasicAuthTab()}</li>
             ${site.SiteType === 1 ? `<li>${renderWPCLITab(id)}</li>` : ""}
@@ -469,7 +469,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
     });
 
     // security rules, WAF, and logs apply to all site types including reverse proxy
-    wireSecurityPanel(root);
+    wireSecurityPanel(root, signal);
     initSecurityPills(root, tab);
     loadSecurityPanel(root);
     wireLogsTab(root, id, signal);

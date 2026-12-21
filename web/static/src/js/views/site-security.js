@@ -7,10 +7,11 @@
 import { api } from '../api.js';
 import { confirm, escapeHtml } from '../helpers.js';
 import { toast } from '../toast.js';
+import { loadDeepScanSettings, renderDeepScanCard, renderDeepScanSettings, renderDeepScans, wireDeepScanSettings } from './site-deep-malware.js';
 
 // renderSecurityPanel renders the shared IP + UA security panel for either
 // global scope (siteId null) or per-site scope (siteId set).
-export function renderSecurityPanel(siteId = null) {
+export function renderSecurityPanel(siteId = null, wordpress = false) {
     const ipBase  = siteId ? `/sites/${siteId}/security/ip` : `/security/ip`;
     const uaBase  = siteId ? `/sites/${siteId}/security/ua` : `/security/ua`;
     const geoBase = siteId ? `/sites/${siteId}/security/country` : `/security/country`;
@@ -216,9 +217,10 @@ export function renderSecurityPanel(siteId = null) {
                 ${siteId ? `
                 <!-- malware scans -->
                 <li>
+                    ${wordpress ? `${renderDeepScanSettings()}<div class="uk-grid-small uk-child-width-1-2@m" uk-grid><div>` : ''}
                     <div class="kp-card uk-padding-small">
                         <div class="uk-flex uk-flex-between uk-flex-middle uk-margin-small-bottom">
-                            <h3 class="kp-view-title">Malware Scans</h3>
+                            <h3 class="kp-view-title">${wordpress ? "Standard Scans" : "Malware Scans"}</h3>
                             <div class="uk-flex" style="gap:8px">
                                 <button class="uk-button kp-btn-primary kp-btn-sm" id="sec-malware-scan" uk-tooltip="Scan this site now" disabled>
                                     <span uk-icon="search"></span>
@@ -234,6 +236,7 @@ export function renderSecurityPanel(siteId = null) {
                             <div uk-spinner="ratio: 0.6"></div>
                         </div>
                     </div>
+                    ${wordpress ? `</div>${renderDeepScanCard()}</div>` : ''}
                 </li>
                 ` : ''}
 
@@ -375,7 +378,10 @@ export async function loadSecurityPanel(root) {
         toast.error("Failed to load security rules: " + e.message);
     }
 
-    if (panel.dataset.siteId) loadMalwarePanel(root, panel.dataset.siteId);
+    if (panel.dataset.siteId && panel.isConnected) {
+        await loadDeepScanSettings(panel);
+        loadMalwarePanel(panel);
+    }
 }
 
 // MALWARE_STATUS maps a scan status to its badge class and label
@@ -386,8 +392,8 @@ const MALWARE_STATUS = {
     4: ["stopped", "Failed"],
 };
 
-// malwarePoll holds the refresh timer armed while a scan is queued or running
-let malwarePoll = null;
+// malwarePolls tracks the current request and timer for each mounted security panel
+const malwarePolls = new WeakMap();
 
 // renderMalwareScans returns the scan history table, with each scan's findings
 // listed beneath it
@@ -449,31 +455,51 @@ function renderMalwareScans(data) {
 
 // loadMalwarePanel fetches the site's scan history and re-polls while a scan is
 // queued or running
-async function loadMalwarePanel(root, siteId) {
-    clearTimeout(malwarePoll);
-    if (!root.querySelector("#sec-malware-list")) return;
+async function loadMalwarePanel(panel) {
+    if (!panel.isConnected) return;
+    const list = panel.querySelector("#sec-malware-list");
+    if (!list) return;
+    const siteId = panel.dataset.siteId;
+    const deepList = panel.querySelector("#sec-deep-list");
+    const previous = malwarePolls.get(panel);
+    clearTimeout(previous?.timer);
+    const poll = { active: previous?.active || false };
+    malwarePolls.set(panel, poll);
+    const current = () => panel.isConnected && malwarePolls.get(panel) === poll;
 
     try {
-        const data = await api.get(`/sites/${siteId}/malware`);
+        const [data, deep] = await Promise.all([
+            api.get(`/sites/${siteId}/malware`),
+            deepList ? api.get(`/sites/${siteId}/malware/deep`).catch((err) => ({ error: err.message, scans: [] })) : null,
+        ]);
+        if (!current() || !data) return;
 
-        // bail if the user navigated away while the fetch was in flight
-        const list = root.querySelector("#sec-malware-list");
-        if (!list) return;
-
-        const active = data.scans.some((s) => s.status === 1);
+        const deepActive = !!deep?.scans.some((scan) => scan.status === 1);
+        poll.active = data.scans.some((scan) => scan.status === 1) || deepActive || (!!deep?.error && poll.active);
+        const busy = poll.active || panel.dataset.scanSubmitting === "true";
         list.innerHTML = renderMalwareScans(data);
-        root.querySelector("#sec-malware-scan").disabled = !data.scannable || active;
-        root.querySelector("#sec-malware-retain").textContent = data.retain_days;
-
-        if (active) malwarePoll = setTimeout(() => loadMalwarePanel(root, siteId), 10000);
+        if (deepActive) {
+            for (const button of list.querySelectorAll(".sec-malware-quarantine")) button.disabled = true;
+        }
+        panel.querySelector("#sec-malware-scan").disabled = !data.scannable || busy;
+        panel.querySelector("#sec-malware-retain").textContent = data.retain_days;
+        if (deep && deepList) {
+            deepList.innerHTML = renderDeepScans(deep, siteId);
+            const form = panel.querySelector("#sec-deep-settings");
+            panel.querySelector("#sec-deep-scan").disabled = !!deep.error || busy ||
+                form.querySelector("fieldset").disabled || form.dataset.dirty === "true";
+        }
     } catch (e) {
-        toast.error("Failed to load malware scans: " + e.message);
+        if (!current()) return;
+        if (!poll.active) list.textContent = e.message;
+    } finally {
+        if (current() && poll.active) poll.timer = setTimeout(() => loadMalwarePanel(panel), 10000);
     }
 }
 
 // wireSecurityPanel attaches save button handlers to the security panel.
 // Must be called after renderSecurityPanel has been inserted into the DOM.
-export function wireSecurityPanel(root) {
+export function wireSecurityPanel(root, signal) {
     const panel = root.querySelector("#security-panel");
     if (!panel) return;
 
@@ -577,23 +603,34 @@ export function wireSecurityPanel(root) {
     // ASN lookup modal
     root.querySelector("#sec-asn-lookup")?.addEventListener("click", () => showASNLookupModal(root));
 
-    // queue an immediate malware scan
-    root.querySelector("#sec-malware-scan")?.addEventListener("click", async () => {
-        const btn  = root.querySelector("#sec-malware-scan");
+    // both scanners share the site's queue and the same history refresh timer
+    const scanButtons = [panel.querySelector("#sec-malware-scan"), panel.querySelector("#sec-deep-scan")];
+    scanButtons.forEach((btn, index) => btn?.addEventListener("click", async () => {
         const orig = btn.innerHTML;
-        btn.disabled = true;
+        panel.dataset.scanSubmitting = "true";
+        for (const button of scanButtons) if (button) button.disabled = true;
         btn.innerHTML = '<div uk-spinner="ratio: 0.5"></div>';
         try {
-            await api.post(`/sites/${panel.dataset.siteId}/malware/scan`);
-            toast.success("Malware scan queued");
-            await loadMalwarePanel(root, panel.dataset.siteId);
+            const type = index === 1 ? "/deep" : "";
+            await api.post(`/sites/${panel.dataset.siteId}/malware${type}/scan`);
+            if (panel.isConnected) {
+                const poll = malwarePolls.get(panel);
+                if (poll) poll.active = true;
+                toast.success(index === 1 ? "Deep scan queued" : "Malware scan queued");
+            }
         } catch (e) {
-            toast.error(e.message);
-            btn.disabled = false;
+            if (panel.isConnected) toast.error(e.message);
         } finally {
+            delete panel.dataset.scanSubmitting;
             btn.innerHTML = orig;
+            loadMalwarePanel(panel);
         }
-    });
+    }));
+    wireDeepScanSettings(panel, () => loadMalwarePanel(panel), signal);
+    signal?.addEventListener("abort", () => {
+        clearTimeout(malwarePolls.get(panel)?.timer);
+        malwarePolls.delete(panel);
+    }, { once: true });
 
     // quarantine a finding's file
     root.querySelector("#sec-malware-list")?.addEventListener("click", async (e) => {
@@ -614,7 +651,7 @@ export function wireSecurityPanel(root) {
         } catch (err) {
             toast.error(err.message);
         } finally {
-            await loadMalwarePanel(root, panel.dataset.siteId);
+            await loadMalwarePanel(panel);
         }
     });
 

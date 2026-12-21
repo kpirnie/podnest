@@ -6,7 +6,7 @@
 
 import { exportMigration, importMigration } from "../migration.js";
 import { api } from "../api.js";
-import { errorState, isAdmin } from "../helpers.js";
+import { errorState, escapeHtml, isAdmin } from "../helpers.js";
 import { toast } from "../toast.js";
 
 // sslIcon returns the appropriate colored icon span for a given ssl status
@@ -42,6 +42,65 @@ async function loadAdminDomainSSL(domain) {
 // SETTINGS_TABS maps each pill index to its hash segment
 const SETTINGS_TABS = ["general", "backups", "notifications", "malware"];
 
+const DEEP_SECRET_SETTINGS = {
+    anthropic_api_key: "Anthropic API Key",
+    openai_api_key: "OpenAI API Key",
+    wordfence_api_key: "Wordfence API Key",
+    malwarebazaar_api_key: "MalwareBazaar API Key",
+};
+
+function renderDeepMalwareSettings(settings) {
+    const providers = { none: "Disabled", anthropic: "Anthropic", openai: "OpenAI", both: "Anthropic and OpenAI" };
+    const model = (key, label) => `<div>
+        <label class="kp-label" for="malware-deep-${key}">${label}</label>
+        <input class="uk-input kp-input" id="malware-deep-${key}" name="${key}" value="${escapeHtml(settings[`malware_deep_${key}`] || "")}" maxlength="256" placeholder="Scanner default">
+    </div>`;
+    const limits = {
+        scan_workers: ["Scan Workers", 32],
+        ai_max_files: ["Maximum AI Items", 2000],
+        ai_max_bytes: ["AI Budget (bytes)", 20971520],
+        ai_file_byte_cap: ["AI Bytes per Item", 131072],
+    };
+    return `
+        <div class="kp-card uk-padding uk-margin-top">
+            <h3 class="kp-view-title uk-margin-small-bottom">WordPress Deep Scans</h3>
+            <form id="malware-deep-form" class="uk-form-stacked">
+                <p class="kp-muted uk-text-small uk-margin-small-bottom">
+                    Deep scans share the scanner CPU, memory, and history limits above. AI analysis also requires opt-in on each site.
+                    It can send flagged code and database excerpts to the selected provider.
+                </p>
+                <div class="uk-grid-small uk-child-width-1-3@m" uk-grid>
+                    <div>
+                        <label class="kp-label" for="malware-deep-provider">AI Provider</label>
+                        <select class="uk-select kp-select" id="malware-deep-provider" name="ai_provider">
+                            ${Object.entries(providers).map(([value, label]) => `<option value="${value}" ${value === settings.malware_deep_ai_provider ? "selected" : ""}>${label}</option>`).join("")}
+                        </select>
+                    </div>
+                    ${model("anthropic_model", "Anthropic Model")}
+                    ${model("openai_model", "OpenAI Model")}
+                </div>
+                <div class="uk-grid-small uk-child-width-1-2@m uk-margin-small-top" uk-grid>
+                    ${Object.entries(DEEP_SECRET_SETTINGS).map(([key, label]) => `<div>
+                        <label class="kp-label" for="malware-deep-${key}">${label}</label>
+                        <input class="uk-input kp-input kp-mono" id="malware-deep-${key}" type="password" name="${key}"
+                            maxlength="4096" autocomplete="new-password" placeholder="${settings[`malware_deep_${key}`] ? "Saved" : "Enter API key"}">
+                        <label class="kp-muted uk-text-small"><input class="uk-checkbox" type="checkbox" name="clear_${key}" ${settings[`malware_deep_${key}`] ? "" : "disabled"}> Remove saved key</label>
+                    </div>`).join("")}
+                </div>
+                <div class="uk-grid-small uk-child-width-1-4@m uk-margin-small-top" uk-grid>
+                    ${Object.entries(limits).map(([key, [label, max]]) => `<div>
+                        <label class="kp-label" for="malware-deep-${key}">${label}</label>
+                        <input class="uk-input kp-input" id="malware-deep-${key}" name="${key}" type="number" min="1" max="${max}" required
+                            value="${escapeHtml(settings[`malware_deep_${key}`] || "")}">
+                    </div>`).join("")}
+                </div>
+                <div class="uk-flex uk-flex-right uk-margin-top">
+                    <button class="uk-button kp-btn-primary" type="submit"><span uk-icon="check"></span> Save Settings</button>
+                </div>
+            </form>
+        </div>`;
+}
+
 // settingsIO returns the per-card export link and import picker for a settings group
 function settingsIO(group) {
     return `
@@ -60,12 +119,13 @@ export async function viewSettings(root, params = {}, signal) {
     if (!isAdmin()) { root.innerHTML = errorState("Access denied"); return; }
 
     // fetch every settings group in parallel
-    const [settings, backupSettings, notificationSettings, resourceSettings, malwareSettings] = await Promise.all([
+    const [settings, backupSettings, notificationSettings, resourceSettings, malwareSettings, deepMalwareSettings] = await Promise.all([
         api.get("/settings"),
         api.get("/settings/backup"),
         api.get("/settings/notifications"),
         api.get("/settings/resources"),
         api.get("/settings/malware"),
+        api.get("/settings/malware/deep"),
     ]);
 
     if (signal?.aborted) return;
@@ -407,6 +467,7 @@ export async function viewSettings(root, params = {}, signal) {
                     </div>
                 </form>
             </div>
+            ${renderDeepMalwareSettings(deepMalwareSettings)}
         </li>
     </ul>
     `;
@@ -566,6 +627,46 @@ export async function viewSettings(root, params = {}, signal) {
         } finally {
             btn.disabled = false;
             btn.innerHTML = orig;
+        }
+    });
+
+    const deepForm = root.querySelector("#malware-deep-form");
+    deepForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const submit = deepForm.querySelector('[type="submit"]');
+        const fd = new FormData(deepForm);
+        const body = {};
+        for (const [key, value] of fd) {
+            if (key.startsWith("clear_")) continue;
+            const clean = value.trim();
+            if (Object.hasOwn(DEEP_SECRET_SETTINGS, key)) {
+                if (fd.has(`clear_${key}`)) body[`malware_deep_${key}`] = "";
+                else if (clean) body[`malware_deep_${key}`] = clean;
+            } else {
+                body[`malware_deep_${key}`] = clean;
+            }
+        }
+
+        const orig = submit.innerHTML;
+        submit.disabled = true;
+        submit.innerHTML = '<div uk-spinner="ratio: 0.6"></div> Saving...';
+        try {
+            await api.put("/settings/malware/deep", body);
+            if (!deepForm.isConnected) return;
+            for (const key of Object.keys(DEEP_SECRET_SETTINGS)) {
+                if (!Object.hasOwn(body, `malware_deep_${key}`)) continue;
+                const hasKey = !!body[`malware_deep_${key}`];
+                deepForm.elements[key].value = "";
+                deepForm.elements[key].placeholder = hasKey ? "Saved" : "Enter API key";
+                deepForm.elements[`clear_${key}`].checked = false;
+                deepForm.elements[`clear_${key}`].disabled = !hasKey;
+            }
+            toast.success("Deep scan settings saved");
+        } catch (err) {
+            if (deepForm.isConnected) toast.error(err.message);
+        } finally {
+            submit.disabled = false;
+            submit.innerHTML = orig;
         }
     });
 
