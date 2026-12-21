@@ -396,6 +396,7 @@ type MalwareScan struct {
 	Scanner             string          `json:"-"`
 	Execution           string          `json:"execution_status,omitempty"`
 	FindingStatus       string          `json:"finding_status,omitempty"`
+	HasReport           bool            `json:"has_report,omitempty"`
 	ScannerRunID        string          `json:"-"`
 	ReportSchemaVersion int             `json:"-"`
 	ReportScope         json.RawMessage `json:"-"`
