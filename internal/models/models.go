@@ -7,6 +7,7 @@ package models
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"podnest/internal/logger"
 	"time"
 )
@@ -360,7 +361,13 @@ const (
 	MalwareStatusError    = 4
 )
 
-// MalwareScan represents a single malware scan run against a site's html directory
+// Malware scanner types stored in kppn_malware_scans.scanner
+const (
+	MalwareScannerStandard = "standard"
+	MalwareScannerDeep     = "deep"
+)
+
+// MalwareScan represents a single malware scan run against a site.
 type MalwareScan struct {
 	ID           int64             `json:"id"`
 	SiteID       int64             `json:"site_id"`
@@ -372,10 +379,18 @@ type MalwareScan struct {
 	Started      time.Time         `json:"started"`
 	Finished     *time.Time        `json:"finished"`
 	Findings     []*MalwareFinding `json:"findings,omitempty"`
+
+	Scanner             string          `json:"-"`
+	Execution           string          `json:"execution_status,omitempty"`
+	FindingStatus       string          `json:"finding_status,omitempty"`
+	ScannerRunID        string          `json:"-"`
+	ReportSchemaVersion int             `json:"-"`
+	ReportScope         json.RawMessage `json:"-"`
+	Report              []byte          `json:"-"`
 }
 
-// MalwareFinding represents one infected file reported by a malware scan;
-// Path is relative to the site's html directory
+// MalwareFinding represents one finding reported by a malware scan.
+// Path is relative to the site's html directory when the finding refers to a file.
 type MalwareFinding struct {
 	ID          int64      `json:"id"`
 	ScanID      int64      `json:"scan_id"`
@@ -383,6 +398,14 @@ type MalwareFinding struct {
 	Path        string     `json:"path"`
 	Signature   string     `json:"signature"`
 	Quarantined *time.Time `json:"quarantined"`
+
+	Source      string          `json:"-"`
+	CheckName   string          `json:"-"`
+	Priority    string          `json:"-"`
+	Location    string          `json:"-"`
+	Details     json.RawMessage `json:"-"`
+	Target      json.RawMessage `json:"-"`
+	Disposition string          `json:"-"`
 }
 
 // WPUpdateItem represents one plugin or theme with an update available
