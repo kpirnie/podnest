@@ -29,6 +29,15 @@ type DBTable struct {
 	Size   int64  `json:"size"`
 }
 
+// DatabaseDumpError carries a safe description for scan history alongside the original error.
+type DatabaseDumpError struct {
+	ScanMessage string
+	cause       error
+}
+
+func (e *DatabaseDumpError) Error() string { return e.cause.Error() }
+func (e *DatabaseDumpError) Unwrap() error { return e.cause }
+
 // DumpDB streams a gzip-compressed dump of the site's database to w. Nothing
 // reaches w until the dump produces output, so a dump that fails to start
 // still leaves the caller free to send an error response.
@@ -38,11 +47,11 @@ func (m *Manager) DumpDB(ctx context.Context, site *models.Site, w io.Writer) er
 	envPath := filepath.Join(m.appPath, "sites", site.Name, ".env")
 	dbName, err := readEnvValue(envPath, "DB_NAME")
 	if err != nil {
-		return fmt.Errorf("DumpDB: DB_NAME: %w", err)
+		return &DatabaseDumpError{"could not read the site's database name", fmt.Errorf("DumpDB: DB_NAME: %w", err)}
 	}
 	rootPass, err := readEnvValue(envPath, "DB_ROOT_PASS")
 	if err != nil {
-		return fmt.Errorf("DumpDB: DB_ROOT_PASS: %w", err)
+		return &DatabaseDumpError{"could not read the site's database credentials", fmt.Errorf("DumpDB: DB_ROOT_PASS: %w", err)}
 	}
 
 	// stream mysqldump from the MariaDB container via podman exec CLI
@@ -65,10 +74,10 @@ func (m *Manager) DumpDB(ctx context.Context, site *models.Site, w io.Writer) er
 
 	stdout, err := dumpCmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("DumpDB: stdout pipe: %w", err)
+		return &DatabaseDumpError{"could not open the database export stream", fmt.Errorf("DumpDB: stdout pipe: %w", err)}
 	}
 	if err := dumpCmd.Start(); err != nil {
-		return fmt.Errorf("DumpDB: start mysqldump: %w", err)
+		return &DatabaseDumpError{"could not start the database export", fmt.Errorf("DumpDB: start mysqldump: %w", err)}
 	}
 
 	// compress on the panel side so the DB container needs no compressor
@@ -83,7 +92,11 @@ func (m *Manager) DumpDB(ctx context.Context, site *models.Site, w io.Writer) er
 	// a failed dump leaves the gzip stream unterminated, so a truncated
 	// download fails its integrity check instead of passing as complete
 	if err := dumpCmd.Wait(); err != nil {
-		return fmt.Errorf("DumpDB: mysqldump wait: %w — dump_stderr: %s", err, dumpStderr.String())
+		stderr := dumpStderr.String()
+		return &DatabaseDumpError{
+			ScanMessage: databaseDumpExitMessage(dumpCmd.ProcessState.ExitCode(), stderr),
+			cause:       fmt.Errorf("DumpDB: mysqldump wait: %w — dump_stderr: %s", err, stderr),
+		}
 	}
 	if err := gz.Close(); err != nil {
 		return fmt.Errorf("DumpDB: gzip close: %w", err)
@@ -91,6 +104,24 @@ func (m *Manager) DumpDB(ctx context.Context, site *models.Site, w io.Writer) er
 
 	logger.Debug("DumpDB: dump streamed for site %s", site.Name)
 	return nil
+}
+
+func databaseDumpExitMessage(code int, stderr string) string {
+	// Never include stderr in scan history. MariaDB errors can contain database content.
+	switch {
+	case strings.Contains(stderr, "Got error: 1045"):
+		return "MariaDB rejected the site's database credentials"
+	case strings.Contains(stderr, "Got error: 1049"):
+		return "MariaDB could not find the site's database"
+	case strings.Contains(stderr, "Got error: 2002"), strings.Contains(stderr, "Got error: 2003"):
+		return "the database export could not connect to MariaDB"
+	case code == 125:
+		return "Podman could not run the database export"
+	case code == 126 || code == 127:
+		return "the database container could not execute MariaDB's dump tool"
+	default:
+		return fmt.Sprintf("MariaDB database export failed (exit %d)", code)
+	}
 }
 
 // IsSQLDumpName reports whether name has a supported SQL dump extension.
