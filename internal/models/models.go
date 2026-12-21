@@ -380,6 +380,19 @@ type DeepMalwareSettings struct {
 	SEOSpamTerms  []string `json:"seo_spam_terms"`
 }
 
+// MalwareTarget identifies one exact file or database value from scanner evidence.
+type MalwareTarget struct {
+	Kind      string `json:"kind"`
+	SHA256    string `json:"sha256"`
+	Path      string `json:"path,omitempty"`
+	Version   string `json:"version,omitempty"`
+	Table     string `json:"table,omitempty"`
+	KeyColumn string `json:"key_column,omitempty"`
+	Column    string `json:"column,omitempty"`
+	Key       string `json:"key,omitempty"`
+	Name      string `json:"name,omitempty"`
+}
+
 // MalwareScan represents a single malware scan run against a site.
 type MalwareScan struct {
 	ID           int64             `json:"id"`

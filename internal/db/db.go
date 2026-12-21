@@ -914,6 +914,22 @@ CREATE TABLE IF NOT EXISTS kppn_malware_finding_reviews (
 
 CREATE INDEX IF NOT EXISTS idx_malware_finding_reviews_finding ON kppn_malware_finding_reviews (finding_id);
 
+CREATE TABLE IF NOT EXISTS kppn_malware_repairs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id   INTEGER  NOT NULL REFERENCES kppn_malware_findings(id) ON DELETE CASCADE,
+    target_index INTEGER  NOT NULL,
+    uid          INTEGER  NOT NULL,
+    username     TEXT     NOT NULL,
+    action       TEXT     NOT NULL,
+    status       TEXT     NOT NULL,
+    backup_id    INTEGER,
+    error        TEXT     NOT NULL DEFAULT '',
+    started      DATETIME NOT NULL DEFAULT (datetime('now')),
+    finished     DATETIME
+);
+
+CREATE INDEX IF NOT EXISTS idx_malware_repairs_target ON kppn_malware_repairs (finding_id, target_index, id);
+
 CREATE TABLE IF NOT EXISTS kppn_malware_deep_settings (
     site_id INTEGER PRIMARY KEY REFERENCES kppn_sites(id) ON DELETE CASCADE,
     config  TEXT    NOT NULL

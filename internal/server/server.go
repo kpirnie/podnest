@@ -221,6 +221,9 @@ func (s *Server) Start() error {
 
 	// a restart kills any scanner mid-run, so close out scans it left open
 	_ = db.FailRunningMalwareScans(s.cfg.DB)
+	if err := db.RecoverMalwareRepairs(s.cfg.DB); err != nil {
+		logger.Error("malware: could not close interrupted repairs: %v", err)
+	}
 	cleanupCtx, cancelCleanup := context.WithTimeout(s.ctx, time.Minute)
 	if err := s.malware.RecoverDeepScanner(cleanupCtx); err != nil {
 		logger.Warn("malware: could not recover the deep scanner: %v", err)

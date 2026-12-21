@@ -139,6 +139,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 
 	// create the malware scan manager
 	malwareMgr := malware.New(podmanClient, database, backupMgr, appPath, "")
+	if err := malwareMgr.SetDeepScannerImage(os.Getenv("PODNEST_DEEP_SCANNER_IMAGE")); err != nil {
+		return err
+	}
 
 	// create the WordPress update check manager
 	wpUpdateMgr := wpupdate.New(podmanClient, database, appPath)
