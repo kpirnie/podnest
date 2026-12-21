@@ -903,6 +903,17 @@ CREATE TABLE IF NOT EXISTS kppn_malware_findings (
 
 CREATE INDEX IF NOT EXISTS idx_malware_findings_scan ON kppn_malware_findings (scan_id);
 
+CREATE TABLE IF NOT EXISTS kppn_malware_finding_reviews (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id  INTEGER  NOT NULL REFERENCES kppn_malware_findings(id) ON DELETE CASCADE,
+    uid         INTEGER  NOT NULL,
+    username    TEXT     NOT NULL,
+    disposition TEXT     NOT NULL,
+    created     DATETIME NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_malware_finding_reviews_finding ON kppn_malware_finding_reviews (finding_id);
+
 CREATE TABLE IF NOT EXISTS kppn_malware_deep_settings (
     site_id INTEGER PRIMARY KEY REFERENCES kppn_sites(id) ON DELETE CASCADE,
     config  TEXT    NOT NULL
