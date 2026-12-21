@@ -221,6 +221,11 @@ func (s *Server) Start() error {
 
 	// a restart kills any scanner mid-run, so close out scans it left open
 	_ = db.FailRunningMalwareScans(s.cfg.DB)
+	cleanupCtx, cancelCleanup := context.WithTimeout(s.ctx, time.Minute)
+	if err := s.malware.RecoverDeepScanner(cleanupCtx); err != nil {
+		logger.Warn("malware: could not recover the deep scanner: %v", err)
+	}
+	cancelCleanup()
 
 	// scan every site's html directory nightly at midnight
 	s.goTracked(s.malwareScheduler)

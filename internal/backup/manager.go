@@ -186,6 +186,7 @@ const (
 	ClaimDisasterRestore
 	ClaimPermissionRepair
 	ClaimSiteMutation
+	ClaimDeepScan
 )
 
 // SiteClaim is one operation's hold on a site. Release frees the site only

@@ -355,6 +355,23 @@ func (c *Client) RemoveExitedContainerWithLabel(ctx context.Context, name, label
 	}
 }
 
+// RemoveStandaloneContainerWithLabel removes a verified disposable container by ID.
+func (c *Client) RemoveStandaloneContainerWithLabel(ctx context.Context, name, label, value string) error {
+	info, err := c.inspectContainer(ctx, name)
+	if err != nil || info == nil {
+		return err
+	}
+	if info.Name != name || info.Pod == nil || *info.Pod != "" || info.IsInfra || info.IsService ||
+		value == "" || info.Config.Labels[label] != value {
+		return fmt.Errorf("container %s does not belong to this panel", name)
+	}
+	id, err := hex.DecodeString(info.ID)
+	if err != nil || len(id) != 32 {
+		return fmt.Errorf("inspect container %s: invalid container ID", name)
+	}
+	return c.RemoveContainer(ctx, info.ID)
+}
+
 // StreamPost performs a POST request and returns the raw response body for
 // streaming endpoints such as exec start — caller is responsible for closing.
 func (c *Client) StreamPost(ctx context.Context, path string, body any) (io.ReadCloser, error) {

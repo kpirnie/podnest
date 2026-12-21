@@ -86,6 +86,15 @@ type ContainerSpec struct {
 	Healthcheck    *HealthcheckConfig `json:"healthconfig,omitempty"`
 	ResourceLimits *ResourceLimits    `json:"resource_limits,omitempty"`
 	Labels         map[string]string  `json:"labels,omitempty"`
+
+	ImageVolumeMode  string     `json:"image_volume_mode,omitempty"`
+	LogConfiguration *LogConfig `json:"log_configuration,omitempty"`
+	Timeout          uint       `json:"timeout,omitempty"`
+}
+
+// LogConfig controls where Podman stores container output.
+type LogConfig struct {
+	Driver string `json:"driver,omitempty"`
 }
 
 // Mount represents a bind mount or volume mount for a container, specifying the source path on the host, the destination path in the container, the type of mount, and any additional options

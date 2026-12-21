@@ -138,7 +138,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	cronMgr := cron.New(database, podmanClient)
 
 	// create the malware scan manager
-	malwareMgr := malware.New(podmanClient, database, appPath, "")
+	malwareMgr := malware.New(podmanClient, database, backupMgr, appPath, "")
 
 	// create the WordPress update check manager
 	wpUpdateMgr := wpupdate.New(podmanClient, database, appPath)
