@@ -474,7 +474,7 @@ async function loadMalwarePanel(panel) {
         ]);
         if (!current() || !data) return;
 
-        const deepActive = !!deep?.scans.some((scan) => scan.status === 1);
+        const deepActive = !!deep?.active || !!deep?.scans.some((scan) => scan.status === 1);
         poll.active = data.scans.some((scan) => scan.status === 1) || deepActive || (!!deep?.error && poll.active);
         const busy = poll.active || panel.dataset.scanSubmitting === "true";
         list.innerHTML = renderMalwareScans(data);
