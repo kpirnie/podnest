@@ -355,10 +355,11 @@ type SiteCron struct {
 
 // Malware scan statuses stored in kppn_malware_scans.status
 const (
-	MalwareStatusRunning  = 1
-	MalwareStatusClean    = 2
-	MalwareStatusInfected = 3
-	MalwareStatusError    = 4
+	MalwareStatusRunning    = 1
+	MalwareStatusClean      = 2
+	MalwareStatusInfected   = 3
+	MalwareStatusError      = 4
+	MalwareStatusIncomplete = 5
 )
 
 // Malware scanner types stored in kppn_malware_scans.scanner
