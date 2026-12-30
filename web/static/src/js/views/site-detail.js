@@ -311,6 +311,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
     const showPHP = site.SiteType === 1 || site.SiteType === 2;
     const showSMTP = [1, 2, 4, 5, 7].includes(site.SiteType);
     const isRP = site.SiteType === 6;
+    const runtimeMessage = runtimeNotice(site);
     const showCrons = [1, 2, 4, 5, 7].includes(site.SiteType);
     const hasDB = [1, 2, 4, 5, 7].includes(site.SiteType);
     const isAdmin = window.KP?.user?.role === 99;
@@ -336,7 +337,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="restart" data-id="${id}" uk-tooltip="Restart the Site"><span uk-icon="refresh"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="flush" data-id="${id}" uk-tooltip="Flush the Caches"><span uk-icon="bolt"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="fix-permissions" data-id="${id}" aria-label="Fix Permissions" uk-tooltip="Fix Permissions"><span uk-icon="lock" aria-hidden="true"></span></button>
-                <button class="uk-button kp-btn-ghost kp-btn-sm kp-btn-recreate" id="sd-recreate" ${runtimeNotice(site) ? "disabled" : ""} uk-tooltip="Recreate &amp; Update the Pod"><span uk-icon="history"></span></button>
+                <button class="uk-button kp-btn-ghost kp-btn-sm kp-btn-recreate" id="sd-recreate" ${runtimeMessage ? "disabled" : ""} uk-tooltip="Recreate &amp; Update the Pod"><span uk-icon="history"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" id="sd-clone" uk-tooltip="Clone the Site"><span uk-icon="move"></span></button>
                 ` : ""}
                 <button class="uk-button kp-btn-ghost kp-btn-sm" id="sd-rename" uk-tooltip="Rename the Site"><span uk-icon="tag"></span></button>
@@ -344,7 +345,12 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
             </div>
         </div>
  
-        ${runtimeNotice(site) ? `<div role="alert" class="uk-alert-${site.Runtime?.state === "deprecated" ? "warning" : "danger"}" uk-alert>${runtimeNotice(site)}</div>` : ""}
+        ${runtimeMessage ? `
+        <div role="alert" class="${site.Runtime?.state === "deprecated" ? "uk-alert uk-alert-warning kp-update-banner" : "uk-alert-danger kp-resource-warning-banner"}">
+            <div class="kp-update-banner-row">
+                <p><span uk-icon="icon: warning" aria-hidden="true"></span> <strong>${runtimeMessage}</strong></p>
+            </div>
+        </div>` : ""}
         ${isRP ? `
         <!-- tab pills (reverse proxy) -->
         <ul class="kp-tab-pills" id="kp-site-pills">
