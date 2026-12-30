@@ -751,7 +751,7 @@ function renderRuntimeCard(panel, family, label, runtimes, signal) {
 
     const form = card.querySelector("form");
     const url = `/settings/runtimes/${family}`;
-    const mutate = async (request, rollback) => {
+    const mutate = async (request, rollback, success) => {
         const controls = [...card.querySelectorAll("button, input")];
         controls.forEach(control => { control.disabled = true; });
         try {
@@ -762,6 +762,7 @@ function renderRuntimeCard(panel, family, label, runtimes, signal) {
             controls.forEach(control => { control.disabled = false; });
             return;
         }
+        if (success) toast.success(success);
         try {
             const updated = await api.get("/settings/runtimes");
             if (!signal?.aborted && updated) renderRuntimeCard(panel, family, label, updated, signal);
@@ -786,7 +787,11 @@ function renderRuntimeCard(panel, family, label, runtimes, signal) {
     card.querySelectorAll('input[type="checkbox"]').forEach(input => {
         input.addEventListener("change", () => {
             const deprecated = input.checked;
-            mutate(() => api.put(`${url}/${input.dataset.id}`, { deprecated }), () => { input.checked = !deprecated; });
+            mutate(
+                () => api.put(`${url}/${input.dataset.id}`, { deprecated }),
+                () => { input.checked = !deprecated; },
+                deprecated ? "Runtime marked deprecated" : "Runtime marked active",
+            );
         });
     });
     card.querySelectorAll('[data-action="remove"]').forEach(button => {
