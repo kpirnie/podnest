@@ -577,15 +577,19 @@ sub vcl_recv {
 }
 
 sub vcl_backend_response {
-    set beresp.ttl   = %s;
-    set beresp.grace = %s;
-
-    # a response that sets a cookie is user-specific
-    if (beresp.http.Set-Cookie) {
+    # Private responses must stay out of shared storage.
+    if (beresp.http.Set-Cookie ||
+        beresp.http.Cache-Control ~ "(?i)(^|,)[[:blank:]]*(private|no-store|no-cache)[[:blank:]]*([=,]|$)") {
         set beresp.uncacheable = true;
         set beresp.ttl = 0s;
         return (deliver);
     }
+
+    # Preserve origin expiry while capping the shared cache lifetime.
+    if (beresp.ttl > %s) {
+        set beresp.ttl = %s;
+    }
+    set beresp.grace = %s;
 
     # do not cache server errors
     if (beresp.status >= 500) {
@@ -609,6 +613,7 @@ sub vcl_deliver {
 		v("first_byte_timeout"),
 		v("between_bytes_timeout"),
 		bypasses.String(),
+		v("ttl"),
 		v("ttl"),
 		v("grace"),
 	), nil
