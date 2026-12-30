@@ -91,6 +91,7 @@ var errPodNotRunning = errors.New("pod failed to reach running state")
 
 // RegisterRoutes mounts all site routes onto api.
 func (h *Handler) RegisterRoutes(api *http.ServeMux) {
+	api.HandleFunc("GET /sites/runtimes", h.apiListActiveRuntimes)
 	api.HandleFunc("GET /sites", h.apiListSites)
 	api.HandleFunc("POST /sites", h.apiCreateSite)
 	api.HandleFunc("GET /sites/{id}", h.apiGetSite)
@@ -222,6 +223,15 @@ func (h *Handler) ResolveSiteMutation(w http.ResponseWriter, r *http.Request) (*
 }
 
 // apiListSites returns a list of sites accessible to the authenticated user.
+func (h *Handler) apiListActiveRuntimes(w http.ResponseWriter, r *http.Request) {
+	runtimes, err := db.ListRuntimes(h.DB, true)
+	if err != nil {
+		siteRuntimeError(w, err)
+		return
+	}
+	apiutil.JSON(w, http.StatusOK, runtimes)
+}
+
 func (h *Handler) apiListSites(w http.ResponseWriter, r *http.Request) {
 
 	// retrieve the authenticated user from the request context
@@ -274,6 +284,11 @@ func (h *Handler) apiListSites(w http.ResponseWriter, r *http.Request) {
 	// construct the response by combining each site with its corresponding domains
 	out := make([]siteWithDomains, 0, len(sites))
 	for _, s := range sites {
+		s.Runtime, err = db.SiteRuntime(h.DB, s)
+		if err != nil {
+			siteRuntimeError(w, err)
+			return
+		}
 		domains := domainMap[s.ID]
 		if domains == nil {
 			domains = []string{}
@@ -300,6 +315,13 @@ func (h *Handler) apiGetSite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+
+	runtime, err := db.SiteRuntime(h.DB, site)
+	if err != nil {
+		siteRuntimeError(w, err)
+		return
+	}
+	site.Runtime = runtime
 
 	// fetch all domains associated with the site from the database
 	domains, err := db.GetDomainsBySite(h.DB, site.ID)
@@ -366,9 +388,8 @@ func (h *Handler) apiCreateSite(w http.ResponseWriter, r *http.Request) {
 	if req.SiteType == 0 {
 		req.SiteType = models.SiteTypeWordPress
 	}
-	if err := ValidateSiteVersions(req.SiteType, req.PHPVersion, req.RuntimeVersion); err != nil {
-		logger.Error("invalid site parameters for creation: %v", err)
-		apiutil.ErrorMsg(w, http.StatusBadRequest, "invalid site type or version")
+	if modules.TypeModule(req.SiteType) == nil {
+		apiutil.ErrorMsg(w, http.StatusBadRequest, "invalid site type")
 		return
 	}
 
@@ -444,6 +465,11 @@ func (h *Handler) apiCreateSite(w http.ResponseWriter, r *http.Request) {
 	}
 	if site.SiteType == models.SiteTypeWordPress && !req.InstallWordPress {
 		site.SiteType = models.SiteTypePHP
+	}
+
+	if err := db.ResolveActiveRuntime(h.DB, site); err != nil {
+		siteRuntimeError(w, err)
+		return
 	}
 
 	// create the site record in the database and handle any errors during creation
@@ -714,14 +740,38 @@ func (h *Handler) apiUpdateSite(w http.ResponseWriter, r *http.Request) {
 	if req.RuntimeVersion != nil {
 		newRuntime = req.RuntimeVersion
 	}
-	if err := ValidateSiteVersions(newType, newPHP, newRuntime); err != nil {
-		logger.Error("invalid site parameters for update on site %d: %v", site.ID, err)
-		apiutil.ErrorMsg(w, http.StatusBadRequest, "invalid site type or version")
+	if modules.TypeModule(newType) == nil {
+		apiutil.ErrorMsg(w, http.StatusBadRequest, "invalid site type")
 		return
 	}
+	proposed := models.Site{SiteType: newType, PHPVersion: newPHP, RuntimeVersion: newRuntime}
+	oldFamily, oldID := models.RuntimeSelection(site)
+	newFamily, newID := models.RuntimeSelection(&proposed)
+	if newFamily != oldFamily && newFamily != "" &&
+		((newFamily == "php" && req.PHPVersion == 0) || (newFamily != "php" && req.RuntimeVersion == nil)) {
+		siteRuntimeError(w, db.ErrRuntimeUnavailable)
+		return
+	}
+	if newType != site.SiteType || newFamily != oldFamily || newID != oldID {
+		if err := db.ResolveActiveRuntime(h.DB, &proposed); err != nil {
+			siteRuntimeError(w, err)
+			return
+		}
+	}
+
+	if proposed.Runtime == nil && newFamily != "" {
+		runtime, err := db.SiteRuntime(h.DB, &proposed)
+		if err != nil {
+			siteRuntimeError(w, err)
+			return
+		}
+		proposed.Runtime = runtime
+	}
+
 	site.SiteType = newType
 	site.PHPVersion = newPHP
 	site.RuntimeVersion = newRuntime
+	site.Runtime = proposed.Runtime
 
 	if req.StartCommand != "" {
 		site.StartCommand = req.StartCommand
@@ -1138,6 +1188,9 @@ func (h *Handler) apiSiteRecreate(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, fileutil.ErrPathEscape):
 		apiutil.Error(w, http.StatusBadRequest, err)
 		return
+	case errors.Is(err, db.ErrRuntimeUnavailable):
+		siteRuntimeError(w, err)
+		return
 	case errors.Is(err, errPodNotRunning):
 		apiutil.ErrorMsg(w, http.StatusInternalServerError, errPodNotRunning.Error())
 		return
@@ -1159,7 +1212,7 @@ func (h *Handler) RecreateSite(ctx context.Context, siteID int64, installWordPre
 	if !modules.TypeModule(site.SiteType).HasPod() {
 		return "", fmt.Errorf("site %s has no pod", site.Name)
 	}
-	status, err := h.recreateSite(ctx, site, installWordPress)
+	status, err := h.recreateSite(ctx, site, installWordPress, false)
 	if err == nil {
 		h.Proxy.PurgeRespCache(siteID)
 	}
@@ -1171,11 +1224,20 @@ func (h *Handler) RecreateRecoveredSite(ctx context.Context, site *models.Site) 
 	if !h.Backup.IsDRSiteRestoring(site.ID) {
 		return fmt.Errorf("site recovery does not own the claim")
 	}
-	_, err := h.recreateSite(ctx, site, nil)
+	_, err := h.recreateSite(ctx, site, nil, true)
 	return err
 }
 
-func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWordPress *bool) (string, error) {
+func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWordPress *bool, recovered bool) (string, error) {
+	if recovered {
+		// Recovery pins the selection before swapping files or removing the pod.
+		family, id := models.RuntimeSelection(site)
+		if family != "" && (site.Runtime.Image() == "" || site.Runtime.Family != family || site.Runtime.ID != id) {
+			return "", db.ErrRuntimeUnavailable
+		}
+	} else if err := db.ResolveActiveRuntime(h.DB, site); err != nil {
+		return "", err
+	}
 
 	// a stopped site is rebuilt and confirmed healthy, then stopped again —
 	// refreshing its containers must not bring it back online
@@ -1469,6 +1531,21 @@ func (h *Handler) apiRenameSite(w http.ResponseWriter, r *http.Request) {
 	}
 	defer claim.Release()
 
+	fresh, err := db.GetSiteByID(h.DB, site.ID)
+	if err != nil {
+		apiutil.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	if fresh == nil || fresh.Name != oldName || fresh.SiteType != site.SiteType {
+		apiutil.ErrorMsg(w, http.StatusConflict, "site changed before rename")
+		return
+	}
+	site = fresh
+	if err := db.ResolveActiveRuntime(h.DB, site); err != nil {
+		siteRuntimeError(w, err)
+		return
+	}
+
 	// the rename runs to completion regardless of the client connection
 	bgCtx := context.Background()
 	ctx, cancel := context.WithTimeout(bgCtx, 30*time.Minute)
@@ -1747,6 +1824,11 @@ func (h *Handler) apiSiteClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := db.ResolveActiveRuntime(h.DB, src); err != nil {
+		siteRuntimeError(w, err)
+		return
+	}
+
 	// define a struct to capture the expected JSON payload for the clone request: the clone's name and its domain
 	var req struct {
 		Name   string `json:"name"`
@@ -1841,6 +1923,7 @@ func (h *Handler) apiSiteClone(w http.ResponseWriter, r *http.Request) {
 		SiteStatus:     models.StatusStopped,
 		SiteType:       src.SiteType,
 		RuntimeVersion: src.RuntimeVersion,
+		Runtime:        src.Runtime,
 		StartCommand:   src.StartCommand,
 		PMAPort:        pmaPort,
 	}

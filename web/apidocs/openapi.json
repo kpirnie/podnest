@@ -128,6 +128,42 @@
       }
     },
     "schemas": {
+      "Runtime": {
+        "type": "object",
+        "required": [
+          "family",
+          "id",
+          "version",
+          "state"
+        ],
+        "properties": {
+          "family": {
+            "type": "string",
+            "enum": [
+              "php",
+              "node",
+              "dotnet",
+              "python"
+            ]
+          },
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "version": {
+            "type": "string",
+            "description": "Numeric tag version in the fixed repository for the runtime family."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "deprecated",
+              "removed"
+            ]
+          }
+        }
+      },
       "SiteSMTPSettings": {
         "type": "object",
         "additionalProperties": false,
@@ -1597,19 +1633,227 @@
         }
       }
     },
+    "/settings/runtimes": {
+      "get": {
+        "tags": [
+          "Settings"
+        ],
+        "summary": "List runtime catalog",
+        "description": "Administrator only. Includes removed entries.",
+        "responses": {
+          "200": {
+            "description": "Runtime versions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Runtime"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Administrator required"
+          }
+        }
+      }
+    },
+    "/settings/runtimes/{family}": {
+      "post": {
+        "tags": [
+          "Settings"
+        ],
+        "summary": "Add or reactivate a runtime version",
+        "description": "Administrator only. Requires the X-CSRF-Token header.",
+        "parameters": [
+          {
+            "name": "family",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "php",
+                "node",
+                "dotnet",
+                "python"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "version"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Saved"
+          },
+          "400": {
+            "description": "Invalid runtime input"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Administrator required"
+          },
+          "409": {
+            "description": "The version already exists and has not been removed."
+          }
+        }
+      }
+    },
+    "/settings/runtimes/{family}/{id}": {
+      "put": {
+        "tags": [
+          "Settings"
+        ],
+        "summary": "Set runtime deprecation",
+        "description": "Administrator only. Requires the X-CSRF-Token header.",
+        "parameters": [
+          {
+            "name": "family",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "php",
+                "node",
+                "dotnet",
+                "python"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "deprecated"
+                ],
+                "properties": {
+                  "deprecated": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Saved"
+          },
+          "400": {
+            "description": "Invalid runtime input"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Administrator required"
+          },
+          "404": {
+            "description": "Runtime version not found or already removed."
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Settings"
+        ],
+        "summary": "Remove a runtime version",
+        "description": "Administrator only. Requires the X-CSRF-Token header.",
+        "parameters": [
+          {
+            "name": "family",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "php",
+                "node",
+                "dotnet",
+                "python"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Saved"
+          },
+          "400": {
+            "description": "Invalid runtime input"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Administrator required"
+          },
+          "404": {
+            "description": "Runtime version not found or already removed."
+          }
+        }
+      }
+    },
     "/settings/export": {
       "post": {
         "tags": [
           "Settings"
         ],
-        "summary": "Export encrypted settings group",
-        "description": "Requires an authenticated session and the X-CSRF-Token header.",
+        "summary": "Export encrypted settings",
+        "description": "Administrator only. Requires the X-CSRF-Token header. The global podnest-settings.pnm package includes the runtime catalog and all exportable settings.",
         "operationId": "post_settings_export",
         "parameters": [
           {
             "name": "group",
             "in": "query",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string",
               "enum": [
@@ -1618,7 +1862,8 @@
                 "notifications",
                 "malware"
               ]
-            }
+            },
+            "description": "Legacy per-group migration scope. Omit for the global settings package."
           }
         ],
         "requestBody": {
@@ -1702,14 +1947,14 @@
         "tags": [
           "Settings"
         ],
-        "summary": "Import encrypted settings group",
-        "description": "Requires an authenticated session and the X-CSRF-Token header.",
+        "summary": "Import encrypted settings",
+        "description": "Administrator only. Requires the X-CSRF-Token header. The global package merges settings and runtime lifecycle data atomically. Local IDs are preserved and conflicting identities are rejected.",
         "operationId": "post_settings_import",
         "parameters": [
           {
             "name": "group",
             "in": "query",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string",
               "enum": [
@@ -1718,7 +1963,8 @@
                 "notifications",
                 "malware"
               ]
-            }
+            },
+            "description": "Legacy per-group migration scope. Omit for the global settings package."
           }
         ],
         "requestBody": {
@@ -1791,6 +2037,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "A runtime identity conflicts with the local catalog."
           }
         }
       }
@@ -8165,6 +8414,33 @@
         ]
       }
     },
+    "/sites/runtimes": {
+      "get": {
+        "tags": [
+          "Sites"
+        ],
+        "summary": "List active runtime versions",
+        "description": "Requires an authenticated session.",
+        "responses": {
+          "200": {
+            "description": "Runtime versions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Runtime"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        }
+      }
+    },
     "/sites/{id}/recreate": {
       "post": {
         "tags": [
@@ -8222,6 +8498,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The configured runtime is deprecated, removed, or unknown, or a site mutation is already in progress."
           }
         },
         "parameters": [

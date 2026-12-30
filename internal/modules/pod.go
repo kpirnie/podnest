@@ -16,6 +16,11 @@ import (
 // enabled for the site) and creates the site pod.
 func PullImagesAndCreatePod(ctx context.Context, client PodmanClient, cfg PodConfig, podName string, imgs []string) error {
 
+	family, id := models.RuntimeSelection(cfg.Site)
+	if family != "" && (cfg.Site.Runtime.Image() == "" || cfg.Site.Runtime.Family != family || cfg.Site.Runtime.ID != id) {
+		return fmt.Errorf("site %s needs an active runtime selection", cfg.Site.Name)
+	}
+
 	for _, img := range withVarnish(imgs, cfg.Configs[models.ConfigVarnish]) {
 		if err := client.PullImage(ctx, img); err != nil {
 			return fmt.Errorf("pull %s: %w", img, err)

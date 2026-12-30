@@ -102,6 +102,11 @@ func Migrate(db *sql.DB) error {
 		return err
 	}
 
+	// seed the runtime catalog for new and existing installations
+	if err := migrateRuntimes(db); err != nil {
+		return err
+	}
+
 	// purge pre-hash bearer tokens
 	if err := migrateTokenHashing(db); err != nil {
 		return err

@@ -20,7 +20,7 @@ func images(site *models.Site) []string {
 		models.ImgDB,
 		models.ImgRedis,
 		models.ImgPMA,
-		models.PHPImage(site.PHPVersion),
+		site.Runtime.Image(),
 	}
 }
 
@@ -45,7 +45,7 @@ func CreateRuntime(ctx context.Context, client modules.PodmanClient, cfg modules
 
 	return containers.CreatePHPRuntime(ctx, client, modules.ContainerConfig{
 		Name:    modules.ContainerName(cfg.Site.Name, "php"),
-		Image:   models.PHPImage(cfg.Site.PHPVersion),
+		Image:   cfg.Site.Runtime.Image(),
 		PodName: podName,
 		User:    fmt.Sprintf("%d:%d", cfg.SiteUID, cfg.SiteUID),
 		Env: map[string]string{

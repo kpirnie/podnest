@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"podnest/internal/apiutil"
 	"podnest/internal/db"
 	"podnest/internal/fileutil"
 	"podnest/internal/handlers/domains"
@@ -68,42 +69,13 @@ func NormalizeSiteName(name string) (string, error) {
 	return clean, nil
 }
 
-// ValidateSiteVersions checks that a requested site type has a registered
-// module and that the version selectors resolve to a real image tag. An
-// unregistered type leaves TypeModule returning nil for every later caller to
-// dereference, and an unknown version silently falls back to a default.
-func ValidateSiteVersions(siteType, phpVersion int, runtimeVersion *int) error {
-
-	// the type must be one the registry knows how to provision
-	if modules.TypeModule(siteType) == nil {
-		return fmt.Errorf("ValidateSiteVersions: unknown site type %d", siteType)
+func siteRuntimeError(w http.ResponseWriter, err error) {
+	if errors.Is(err, db.ErrRuntimeUnavailable) {
+		apiutil.ErrorMsg(w, http.StatusConflict, err.Error())
+		return
 	}
-
-	// php version is a map key, not a free integer
-	if _, ok := models.PHPVersionMap[phpVersion]; phpVersion != 0 && !ok {
-		return fmt.Errorf("ValidateSiteVersions: unknown php version %d", phpVersion)
-	}
-
-	// runtime version only applies to the runtime-backed types
-	if runtimeVersion != nil {
-		switch siteType {
-		case models.SiteTypeNode:
-			if _, ok := models.NodeVersionMap[*runtimeVersion]; !ok {
-				return fmt.Errorf("ValidateSiteVersions: unknown node version %d", *runtimeVersion)
-			}
-		case models.SiteTypeDotNet:
-			if _, ok := models.DotNetVersionMap[*runtimeVersion]; !ok {
-				return fmt.Errorf("ValidateSiteVersions: unknown dotnet version %d", *runtimeVersion)
-			}
-		case models.SiteTypePython:
-			if _, ok := models.PythonVersionMap[*runtimeVersion]; !ok {
-				return fmt.Errorf("ValidateSiteVersions: unknown python version %d", *runtimeVersion)
-			}
-		}
-	}
-
-	// valid
-	return nil
+	logger.Error("site runtime: %v", err)
+	apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not load site runtime")
 }
 
 // cloneDatabase copies the database from the source site to the clone site.

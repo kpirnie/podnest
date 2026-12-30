@@ -49,24 +49,41 @@ export const statusBadge = (status) => {
     return `<span class="kp-status kp-status-${cls}">${label}</span>`;
 };
 
-const phpLabel = (v) =>
-    ({ 3: "8.2", 4: "8.3", 5: "8.4", 6: "8.5" })[v] || "?";
-
 export const siteTypeLabel = (t) =>
     ({ 1: "WordPress", 2: "PHP", 3: "Static", 4: "Node.js", 5: ".NET", 6: "Reverse Proxy", 7: "Python" })[t] || "?";
 
 export const isAdmin = () => window.KP.user.role === window.KP.roles.admin;
 
+export const runtimeFamilies = { php: "PHP", node: "Node.js", dotnet: ".NET", python: "Python" };
+export const runtimeFamily = (type) => ({ 1: "php", 2: "php", 4: "node", 5: "dotnet", 7: "python" })[type];
+
 export const versionLabel = (site) => {
-    switch (site.SiteType) {
-        case 1: case 2: return `PHP ${phpLabel(site.PHPVersion)}`;
-        case 4: return `Node ${{ 2: "22", 4: "24", 5: "25", 6: "26" }[site.RuntimeVersion] || "?"}`;
-        case 5: return `.NET ${{ 1: "8.0", 2: "9.0", 3: "10.0" }[site.RuntimeVersion] || "?"}`;
-        case 7: return `Python ${{ 1: "3.11", 2: "3.12", 3: "3.13", 4: "3.14" }[site.RuntimeVersion] || "?"}`;
-        case 6: return "Reverse Proxy";
-        default: return "";
-    }
+    const family = runtimeFamily(site.SiteType);
+    if (!family) return site.SiteType === 6 ? "Reverse Proxy" : "";
+    const version = site.Runtime?.version;
+    return `${runtimeFamilies[family]} ${version ? escapeHtml(version) : "unknown version"}`;
 };
+
+export const runtimeNotice = (site) => {
+    if (!runtimeFamily(site.SiteType) || site.Runtime?.state === "active") return "";
+    const label = versionLabel(site);
+    if (site.Runtime?.state === "deprecated") return `${label} is deprecated. Select an active runtime before recreating this site.`;
+    if (site.Runtime?.state === "removed") return `${label} has been removed. This site can continue running. Select an active runtime before recreating it.`;
+    return `${label}. Select an active runtime before recreating this site.`;
+};
+
+export function runtimeOptions(runtimes, family, current) {
+    const entries = runtimes.filter(runtime => runtime.family === family);
+    const defaultID = { php: 3, node: 2, dotnet: 3, python: 4 }[family];
+    const selected = current?.id ?? (entries.find(runtime => runtime.id === defaultID) || entries[0])?.id;
+    if (current && !entries.some(runtime => runtime.id === selected)) entries.unshift(current);
+    if (!entries.length) return '<option value="">No active versions</option>';
+    return entries.map(runtime => {
+        const label = runtime.version ? escapeHtml(runtime.version) : `Unknown ID ${Number(runtime.id)}`;
+        const state = runtime.state === "active" ? "" : ` (${escapeHtml(runtime.state)})`;
+        return `<option value="${Number(runtime.id)}" ${runtime.id === selected ? "selected" : ""}>${runtimeFamilies[family]} ${label}${state}</option>`;
+    }).join("");
+}
 
 export const cardRow = (label, value, cls = "") =>
     `<div class="kp-list-card-row">

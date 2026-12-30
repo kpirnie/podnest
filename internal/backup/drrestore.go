@@ -196,6 +196,12 @@ func (m *Manager) restoreDRRecord(ctx context.Context, s3 *s3Config, id, passwor
 		err = errors.New("site identity has changed since the recovery point")
 	}
 	if err == nil {
+		if runtimeErr := db.ResolveActiveRuntime(m.db, site); runtimeErr != nil {
+			_, saveErr := m.db.ExecContext(ctx, `UPDATE kppn_dr_restore SET state='failed',error=? WHERE site_id=?`, runtimeErr.Error(), entry.SiteID)
+			return errors.Join(runtimeErr, saveErr)
+		}
+	}
+	if err == nil {
 		err = m.resumeDRSwap(ctx, site)
 	}
 	if err == nil {

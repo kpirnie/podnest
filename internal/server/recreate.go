@@ -84,8 +84,13 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 	if refreshGlobals {
 		refs = append(refs, models.ImgSFTP, models.ImgFail2Ban)
 	}
+	blocked := make(map[int64]error)
 	for _, site := range all {
 		if modules.TypeModule(site.SiteType).HasPod() {
+			if err := db.ResolveActiveRuntime(s.cfg.DB, site); err != nil {
+				blocked[site.ID] = err
+				continue
+			}
 			refs = append(refs, modules.SiteImages(site, varnish[site.ID])...)
 		}
 	}
@@ -105,6 +110,12 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !modules.TypeModule(site.SiteType).HasPod() {
+			continue
+		}
+
+		if err := blocked[site.ID]; err != nil {
+			results = append(results, RecreateResult{Name: site.Name, Error: err.Error()})
+			failed = true
 			continue
 		}
 

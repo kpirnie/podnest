@@ -6,7 +6,7 @@
 
 import { exportMigration, importMigration } from "../migration.js";
 import { api } from "../api.js";
-import { errorState, escapeHtml, isAdmin } from "../helpers.js";
+import { confirm, errorState, escapeHtml, isAdmin, runtimeFamilies } from "../helpers.js";
 import { toast } from "../toast.js";
 
 // sslIcon returns the appropriate colored icon span for a given ssl status
@@ -40,7 +40,7 @@ async function loadAdminDomainSSL(domain) {
 }
 
 // SETTINGS_TABS maps each pill index to its hash segment
-const SETTINGS_TABS = ["general", "backups", "notifications", "malware"];
+const SETTINGS_TABS = ["general", "backups", "notifications", "malware", "runtimes"];
 
 const DEEP_SECRET_SETTINGS = {
     anthropic_api_key: "Anthropic API Key",
@@ -101,16 +101,16 @@ function renderDeepMalwareSettings(settings) {
         </div>`;
 }
 
-// settingsIO returns the per-card export link and import picker for a settings group
-function settingsIO(group) {
+// settingsIO returns the shared encrypted settings controls
+function settingsIO() {
     return `
         <div class="uk-flex" style="gap:8px">
-            <button type="button" class="uk-button kp-btn-ghost kp-btn-sm kp-settings-export" data-group="${group}" uk-tooltip="Export encrypted settings">
+            <button type="button" class="uk-button kp-btn-ghost kp-btn-sm kp-settings-export" uk-tooltip="Export encrypted settings">
                 <span uk-icon="download"></span>
             </button>
             <label class="uk-button kp-btn-ghost kp-btn-sm" style="cursor:pointer" uk-tooltip="Import encrypted settings">
                 <span uk-icon="upload"></span>
-                <input type="file" class="kp-settings-import" data-group="${group}" accept=".pnm" style="display:none">
+                <input type="file" class="kp-settings-import" accept=".pnm" style="display:none">
             </label>
         </div>`;
 }
@@ -136,12 +136,16 @@ export async function viewSettings(root, params = {}, signal) {
     </div>
 
     <!-- tab pills -->
-    <ul class="kp-tab-pills" id="kp-settings-pills">
+    <div class="uk-flex uk-flex-between uk-flex-middle uk-flex-wrap uk-margin-bottom" style="gap:8px">
+    <ul class="kp-tab-pills uk-margin-remove" id="kp-settings-pills">
         <li data-pill="0"><a href="#"><span uk-icon="icon: cog; ratio: 0.85"></span> General</a></li>
         <li data-pill="1"><a href="#"><span uk-icon="icon: cloud-upload; ratio: 0.85"></span> Backups</a></li>
         <li data-pill="2"><a href="#"><span uk-icon="icon: bell; ratio: 0.85"></span> Notifications</a></li>
         <li data-pill="3"><a href="#"><span uk-icon="icon: bolt; ratio: 0.85"></span> Malware</a></li>
+        <li data-pill="4"><a href="#"><span uk-icon="icon: server; ratio: 0.85"></span> Runtimes</a></li>
     </ul>
+    ${settingsIO()}
+    </div>
 
     <!-- switcher panels -->
     <ul class="uk-switcher uk-margin-large-bottom" id="kp-settings-switcher">
@@ -150,7 +154,6 @@ export async function viewSettings(root, params = {}, signal) {
         <li>
             <div class="kp-card uk-padding">
                 <div class="uk-flex uk-flex-right uk-margin-bottom">
-                    ${settingsIO("general")}
                 </div>
                 <form id="settings-form" class="uk-form-stacked">
                     <div class="uk-margin">
@@ -229,7 +232,6 @@ export async function viewSettings(root, params = {}, signal) {
         <li>
             <div class="kp-card uk-padding">
                 <div class="uk-flex uk-flex-right uk-margin-bottom">
-                    ${settingsIO("backups")}
                 </div>
                 <form id="backup-form" class="uk-form-stacked">
                     <div class="uk-grid-medium uk-child-width-1-2@m" uk-grid>
@@ -338,7 +340,6 @@ export async function viewSettings(root, params = {}, signal) {
         <li>
             <div class="kp-card uk-padding">
                 <div class="uk-flex uk-flex-right uk-flex-middle uk-margin-bottom">
-                    ${settingsIO("notifications")}
                 </div>
                 <form id="notifications-form" class="uk-form-stacked">
                     <div class="uk-grid-medium uk-child-width-1-2@m" uk-grid>
@@ -424,7 +425,6 @@ export async function viewSettings(root, params = {}, signal) {
         <li>
             <div class="kp-card uk-padding">
                 <div class="uk-flex uk-flex-right uk-margin-bottom">
-                    ${settingsIO("malware")}
                 </div>
                 <form id="malware-form" class="uk-form-stacked">
                     <p class="kp-muted uk-text-small uk-margin-bottom">
@@ -469,6 +469,7 @@ export async function viewSettings(root, params = {}, signal) {
             </div>
             ${renderDeepMalwareSettings(deepMalwareSettings)}
         </li>
+        <li id="settings-runtimes"></li>
     </ul>
     `;
 
@@ -487,6 +488,7 @@ export async function viewSettings(root, params = {}, signal) {
         });
     });
     showTab(Math.max(0, SETTINGS_TABS.indexOf(params.tab)));
+    loadRuntimeSettings(root.querySelector("#settings-runtimes"), signal);
 
     // load the ssl status for the current admin domain if one is set
     if (settings.admin_domain) {
@@ -495,9 +497,8 @@ export async function viewSettings(root, params = {}, signal) {
 
     root.querySelectorAll(".kp-settings-export").forEach((button) => {
         button.addEventListener("click", async () => {
-            const group = button.dataset.group;
             try {
-                await exportMigration(`/api/settings/export?group=${encodeURIComponent(group)}`, `podnest-settings-${group}.pnm`);
+                await exportMigration("/api/settings/export", "podnest-settings.pnm");
             } catch (err) {
                 toast.error(err.message);
             }
@@ -508,12 +509,11 @@ export async function viewSettings(root, params = {}, signal) {
         input.addEventListener("change", async (e) => {
             const file = e.target.files[0];
             if (!file) return;
-            const group = e.target.dataset.group;
             try {
-                const data = await importMigration(`/api/settings/import?group=${encodeURIComponent(group)}`, file);
+                const data = await importMigration("/api/settings/import", file);
                 if (!data) return;
                 toast.success("Settings imported");
-                await viewSettings(root, { tab: group }, signal);
+                await viewSettings(root, { tab: location.hash.split("/")[1] }, signal);
             } catch (err) {
                 toast.error(err.message);
             } finally {
@@ -694,5 +694,101 @@ export async function viewSettings(root, params = {}, signal) {
             btn.disabled = false;
             btn.innerHTML = orig;
         }
+    });
+}
+
+async function loadRuntimeSettings(panel, signal) {
+    try {
+        const runtimes = await api.get("/settings/runtimes");
+        if (signal?.aborted || !runtimes) return;
+        for (const [family, label] of Object.entries(runtimeFamilies)) {
+            renderRuntimeCard(panel, family, label, runtimes, signal);
+        }
+    } catch (err) {
+        if (!signal?.aborted) panel.innerHTML = errorState(err.message);
+    }
+}
+
+function renderRuntimeCard(panel, family, label, runtimes, signal) {
+    const card = document.createElement("div");
+    card.className = "kp-card uk-padding-small uk-margin-small-bottom";
+    card.dataset.family = family;
+    const entries = runtimes.filter(runtime => runtime.family === family && runtime.state !== "removed");
+    card.innerHTML = `
+        <div class="uk-flex uk-flex-between uk-flex-middle uk-margin-small-bottom">
+            <h3 class="kp-view-title uk-margin-remove">${label}</h3>
+            <button type="button" class="uk-button kp-btn-ghost kp-btn-sm" data-action="add" uk-tooltip="Add Version">
+                <span uk-icon="plus"></span>
+            </button>
+        </div>
+        ${entries.length ? entries.map(runtime => `
+            <div class="uk-flex uk-flex-between uk-flex-middle uk-margin-small-top">
+                <span class="kp-mono">${escapeHtml(runtime.version)}</span>
+                <div class="uk-flex uk-flex-middle" style="gap:8px">
+                    <label><input type="checkbox" class="uk-checkbox" data-id="${Number(runtime.id)}" ${runtime.state === "deprecated" ? "checked" : ""}> Deprecated</label>
+                    <button type="button" class="uk-button kp-btn-danger kp-btn-sm" data-action="remove" data-id="${Number(runtime.id)}" aria-label="Remove ${label} ${escapeHtml(runtime.version)}">
+                        <span uk-icon="trash"></span>
+                    </button>
+                </div>
+            </div>`).join("") : '<p class="kp-muted uk-text-small">No versions configured</p>'}
+        <form class="uk-hidden uk-margin-small-top">
+            <div class="uk-flex kp-domain-add-wrap">
+                <input class="uk-input kp-input kp-input-sm" name="version" type="text" aria-label="${label} version" required>
+                <button type="submit" class="uk-button kp-btn-primary kp-btn-sm">Add</button>
+                <button type="button" class="uk-button kp-btn-ghost kp-btn-sm" data-action="cancel">Cancel</button>
+            </div>
+        </form>`;
+
+    const current = panel.querySelector(`[data-family="${family}"]`);
+    if (current) current.replaceWith(card);
+    else panel.append(card);
+
+    const form = card.querySelector("form");
+    const url = `/settings/runtimes/${family}`;
+    const mutate = async (request, rollback) => {
+        const controls = [...card.querySelectorAll("button, input")];
+        controls.forEach(control => { control.disabled = true; });
+        try {
+            await request();
+        } catch (err) {
+            rollback?.();
+            toast.error(err.message);
+            controls.forEach(control => { control.disabled = false; });
+            return;
+        }
+        try {
+            const updated = await api.get("/settings/runtimes");
+            if (!signal?.aborted && updated) renderRuntimeCard(panel, family, label, updated, signal);
+        } catch (err) {
+            card.innerHTML = errorState(err.message);
+        }
+    };
+
+    card.querySelector('[data-action="add"]').addEventListener("click", () => {
+        form.classList.remove("uk-hidden");
+        form.elements.version.focus();
+    });
+    card.querySelector('[data-action="cancel"]').addEventListener("click", () => {
+        form.reset();
+        form.classList.add("uk-hidden");
+    });
+    form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const version = form.elements.version.value;
+        mutate(() => api.post(url, { version }));
+    });
+    card.querySelectorAll('input[type="checkbox"]').forEach(input => {
+        input.addEventListener("change", () => {
+            const deprecated = input.checked;
+            mutate(() => api.put(`${url}/${input.dataset.id}`, { deprecated }), () => { input.checked = !deprecated; });
+        });
+    });
+    card.querySelectorAll('[data-action="remove"]').forEach(button => {
+        button.addEventListener("click", async () => {
+            button.disabled = true;
+            const ok = await confirm("Remove Runtime", "Existing sites can keep running. Recreation will require an active runtime.");
+            if (ok && !signal?.aborted) await mutate(() => api.delete(`${url}/${button.dataset.id}`));
+            else button.disabled = false;
+        });
     });
 }

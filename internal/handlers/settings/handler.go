@@ -7,17 +7,23 @@ package settings
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
+	"net/mail"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"podnest/internal/apiutil"
 	"podnest/internal/auth"
+	"podnest/internal/backup"
 	"podnest/internal/db"
+	"podnest/internal/handlers/domains"
 	"podnest/internal/logger"
 	"podnest/internal/models"
 )
@@ -81,6 +87,10 @@ func (h *Handler) RegisterRoutes(api *http.ServeMux) {
 		return auth.RequireAPIAdmin(http.HandlerFunc(fn))
 	}
 
+	api.Handle("GET /settings/runtimes", admin(h.apiListRuntimes))
+	api.Handle("POST /settings/runtimes/{family}", admin(h.apiAddRuntime))
+	api.Handle("PUT /settings/runtimes/{family}/{id}", admin(h.apiUpdateRuntime))
+	api.Handle("DELETE /settings/runtimes/{family}/{id}", admin(h.apiRemoveRuntime))
 	api.Handle("GET /settings", admin(h.apiGetSettings))
 	api.Handle("PUT /settings", admin(h.apiUpdateSettings))
 	api.Handle("POST /settings/export", admin(h.apiExportSettings))
@@ -144,57 +154,88 @@ func (h *Handler) apiUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	apiutil.JSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+func migrationSettings(group string) ([]string, string, string) {
+	if group != "" {
+		return settingGroups[group], "settings:" + group, "podnest-settings-" + group + ".pnm"
+	}
+	var keys []string
+	for _, groupKeys := range settingGroups {
+		keys = append(keys, groupKeys...)
+	}
+	return keys, "settings", "podnest-settings.pnm"
+}
+
 func (h *Handler) apiExportSettings(w http.ResponseWriter, r *http.Request) {
 	group := r.URL.Query().Get("group")
-	keys, ok := settingGroups[group]
-	if !ok {
+	keys, scope, filename := migrationSettings(group)
+	if keys == nil {
 		apiutil.ErrorMsg(w, http.StatusBadRequest, "unknown settings group")
 		return
 	}
 
-	values := make(map[string]string, len(keys))
-	for _, k := range keys {
-		v, err := db.GetSetting(h.DB, k)
+	values, runtimes, err := db.ExportSettings(h.DB, keys, group == "")
+	if err != nil {
+		logger.Error("apiExportSettings: %v", err)
+		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not read settings")
+		return
+	}
+	if group == "" {
+		catalog, err := json.Marshal(runtimes)
 		if err != nil {
-			logger.Error("apiExportSettings: failed to retrieve '%s': %v", k, err)
-			apiutil.Error(w, http.StatusInternalServerError, err)
+			runtimeSettingsError(w, err)
 			return
 		}
-		values[k] = v
+		values["runtimes"] = string(catalog)
 	}
 
-	apiutil.ExportMigration(w, r, fmt.Sprintf("podnest-settings-%s.pnm", group), "settings:"+group, values)
+	apiutil.ExportMigration(w, r, filename, scope, values)
 }
 
 func (h *Handler) apiImportSettings(w http.ResponseWriter, r *http.Request) {
 	group := r.URL.Query().Get("group")
-	keys, ok := settingGroups[group]
-	if !ok {
+	keys, scope, _ := migrationSettings(group)
+	if keys == nil {
 		apiutil.ErrorMsg(w, http.StatusBadRequest, "unknown settings group")
 		return
 	}
-	allowed := make(map[string]bool, len(keys))
-	for _, k := range keys {
-		allowed[k] = true
-	}
 
-	values, err := apiutil.ImportMigration(w, r, "settings:"+group)
+	values, err := apiutil.ImportMigration(w, r, scope)
 	if err != nil {
 		apiutil.ErrorMsg(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	var runtimes []models.Runtime
+	if group == "" {
+		runtimes, err = decodeRuntimeCatalog(values["runtimes"])
+		if err != nil {
+			apiutil.ErrorMsg(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		delete(values, "runtimes")
+	}
 	for key, value := range values {
-		if !allowed[key] {
+		if !slices.Contains(keys, key) {
 			apiutil.ErrorMsg(w, http.StatusBadRequest, "migration package contains an unknown setting")
 			return
 		}
 		if maskedSetting(value) {
 			delete(values, key)
+			continue
 		}
+		clean, err := validateImportedSetting(key, value)
+		if err != nil {
+			apiutil.ErrorMsg(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		values[key] = clean
 	}
 
-	if err := db.SetSettings(h.DB, values); err != nil {
-		logger.Error("apiImportSettings: failed to persist settings group %s", group)
+	if err := db.ImportSettings(h.DB, values, runtimes); err != nil {
+		if errors.Is(err, db.ErrRuntimeConflict) {
+			apiutil.ErrorMsg(w, http.StatusConflict, err.Error())
+			return
+		}
+		logger.Error("apiImportSettings: failed to persist settings: %v", err)
 		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not save settings")
 		return
 	}
@@ -202,8 +243,64 @@ func (h *Handler) apiImportSettings(w http.ResponseWriter, r *http.Request) {
 		h.applySettingLive(key, value)
 	}
 
-	logger.Debug("apiImportSettings: imported %d %s settings", len(values), group)
+	logger.Debug("apiImportSettings: imported %d settings", len(values))
 	apiutil.JSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func validateImportedSetting(key, value string) (string, error) {
+	if value == "" {
+		return value, nil
+	}
+	invalid := fmt.Errorf("invalid value for %s", key)
+	if _, ok := malwareSettingBounds[key]; ok {
+		return validateMalwareSetting(key, value)
+	}
+
+	switch key {
+	case "admin_domain":
+		domain, err := domains.NormalizeDomain(value)
+		if err != nil {
+			return "", invalid
+		}
+		return domain, nil
+	case "backup_schedule":
+		if _, err := backup.NextScheduledRun(value, time.Now()); err != nil {
+			return "", invalid
+		}
+	case "resource_webhook_url", "s3_endpoint":
+		endpoint, err := url.Parse(value)
+		if err != nil || endpoint.Hostname() == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") {
+			return "", invalid
+		}
+	case "smtp_from":
+		if _, err := mail.ParseAddress(value); err != nil {
+			return "", invalid
+		}
+	case "smtp_tls":
+		if value != "true" && value != "false" && value != "1" && value != "0" {
+			return "", invalid
+		}
+	case "backup_retain_days", "resource_ram_reserve_gb", "resource_poll_interval", "resource_throttle_pct", "shutdown_job_timeout", "smtp_port":
+		bounds := map[string][2]float64{
+			"backup_retain_days": {1, 365}, "resource_ram_reserve_gb": {0.5, 64},
+			"resource_poll_interval": {5, 300}, "resource_throttle_pct": {10, 90},
+			"shutdown_job_timeout": {1, 60}, "smtp_port": {1, 65535},
+		}[key]
+		n, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(n) || n < bounds[0] || n > bounds[1] {
+			return "", invalid
+		}
+		if key != "resource_ram_reserve_gb" && key != "resource_throttle_pct" {
+			if _, err := strconv.Atoi(value); err != nil {
+				return "", invalid
+			}
+		}
+	default:
+		if strings.ContainsAny(value, "\x00\r\n") {
+			return "", invalid
+		}
+	}
+	return value, nil
 }
 
 func (h *Handler) apiGetBackupSettings(w http.ResponseWriter, r *http.Request) {
@@ -441,19 +538,13 @@ func (h *Handler) apiUpdateMalwareSettings(w http.ResponseWriter, r *http.Reques
 	// validate everything before persisting anything so a bad value saves nothing
 	clean := make(map[string]string, len(incoming))
 	for k, v := range incoming {
-		b, ok := malwareSettingBounds[k]
-		if !ok {
+		if _, ok := malwareSettingBounds[k]; !ok {
 			logger.Warn("apiUpdateMalwareSettings: rejected unknown key '%s'", k)
 			continue
 		}
-		v = strings.TrimSpace(v)
-		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || f < b[0] || f > b[1] {
-			apiutil.ErrorMsg(w, http.StatusBadRequest, fmt.Sprintf("%s must be between %g and %g", k, b[0], b[1]))
-			return
-		}
-		if k != "malware_cpus" && f != math.Trunc(f) {
-			apiutil.ErrorMsg(w, http.StatusBadRequest, fmt.Sprintf("%s must be a whole number", k))
+		v, err := validateMalwareSetting(k, v)
+		if err != nil {
+			apiutil.ErrorMsg(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		clean[k] = v
@@ -469,6 +560,19 @@ func (h *Handler) apiUpdateMalwareSettings(w http.ResponseWriter, r *http.Reques
 
 	logger.Debug("apiUpdateMalwareSettings: updated malware scan settings")
 	apiutil.JSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func validateMalwareSetting(key, value string) (string, error) {
+	bounds := malwareSettingBounds[key]
+	value = strings.TrimSpace(value)
+	n, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(n) || n < bounds[0] || n > bounds[1] {
+		return "", fmt.Errorf("%s must be between %g and %g", key, bounds[0], bounds[1])
+	}
+	if key != "malware_cpus" && n != math.Trunc(n) {
+		return "", fmt.Errorf("%s must be a whole number", key)
+	}
+	return value, nil
 }
 
 func (h *Handler) applySettingLive(k, v string) {

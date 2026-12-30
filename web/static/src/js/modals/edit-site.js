@@ -5,11 +5,20 @@
 "use strict";
 
 import { api } from '../api.js';
-import { hideProgressModal, showProgressModal } from '../helpers.js';
+import { hideProgressModal, runtimeFamily, runtimeOptions, showProgressModal } from '../helpers.js';
 import { router } from '../router.js';
 import { toast } from '../toast.js';
 
 export async function showEditSiteModal(site) {
+    let runtimes;
+    try {
+        runtimes = await api.get("/sites/runtimes");
+        if (!runtimes) return;
+    } catch (err) {
+        toast.error(err.message);
+        return;
+    }
+
     const html = `
         <div id="kp-edit-site-modal" uk-modal>
             <div class="uk-modal-dialog kp-modal uk-modal-body uk-width-large">
@@ -35,36 +44,25 @@ export async function showEditSiteModal(site) {
                         <div class="uk-width-1-2@s" id="es-php-version-wrap">
                             <label class="kp-label">PHP Version</label>
                             <select class="uk-select kp-select" name="php_version">
-                                <option value="3" ${site.PHPVersion === 3 ? "selected" : ""}>PHP 8.2</option>
-                                <option value="4" ${site.PHPVersion === 4 ? "selected" : ""}>PHP 8.3</option>
-                                <option value="5" ${site.PHPVersion === 5 ? "selected" : ""}>PHP 8.4</option>
-                                <option value="6" ${site.PHPVersion === 6 ? "selected" : ""}>PHP 8.5</option>
+                                ${runtimeOptions(runtimes, "php", site.Runtime?.family === "php" ? site.Runtime : null)}
                             </select>
                         </div>
                         <div class="uk-width-1-2@s uk-hidden" id="es-node-version-wrap">
                             <label class="kp-label">Node.js Version</label>
                             <select class="uk-select kp-select" name="node_version">
-                                <option value="2" ${site.RuntimeVersion === 2 ? "selected" : ""}>Node 22 (LTS)</option>
-                                <option value="4" ${site.RuntimeVersion === 4 ? "selected" : ""}>Node 24</option>
-                                <option value="5" ${site.RuntimeVersion === 5 ? "selected" : ""}>Node 25</option>
-                                <option value="6" ${site.RuntimeVersion === 6 ? "selected" : ""}>Node 26</option>                                
+                                ${runtimeOptions(runtimes, "node", site.Runtime?.family === "node" ? site.Runtime : null)}
                             </select>
                         </div>
                         <div class="uk-width-1-2@s uk-hidden" id="es-dotnet-version-wrap">
                             <label class="kp-label">.NET Version</label>
                             <select class="uk-select kp-select" name="dotnet_version">
-                                <option value="1" ${site.RuntimeVersion === 1 ? "selected" : ""}>.NET 8.0 (LTS)</option>
-                                <option value="2" ${site.RuntimeVersion === 2 ? "selected" : ""}>.NET 9.0</option>
-                                <option value="3" ${site.RuntimeVersion === 3 ? "selected" : ""}>.NET 10.0 (LTS)</option>
+                                ${runtimeOptions(runtimes, "dotnet", site.Runtime?.family === "dotnet" ? site.Runtime : null)}
                             </select>
                         </div>
                         <div class="uk-width-1-2@s uk-hidden" id="es-python-version-wrap">
                             <label class="kp-label">Python Version</label>
                             <select class="uk-select kp-select" name="python_version">
-                                <option value="1" ${site.SiteType === 7 && site.RuntimeVersion === 1 ? "selected" : ""}>Python 3.11</option>
-                                <option value="2" ${site.SiteType === 7 && site.RuntimeVersion === 2 ? "selected" : ""}>Python 3.12</option>
-                                <option value="3" ${site.SiteType === 7 && site.RuntimeVersion === 3 ? "selected" : ""}>Python 3.13</option>
-                                <option value="4" ${site.SiteType !== 7 || site.RuntimeVersion === 4 ? "selected" : ""}>Python 3.14</option>
+                                ${runtimeOptions(runtimes, "python", site.Runtime?.family === "python" ? site.Runtime : null)}
                             </select>
                         </div>
                         <div class="uk-width-1-1 uk-hidden" id="es-start-command-wrap">
@@ -73,6 +71,9 @@ export async function showEditSiteModal(site) {
                         </div>
                         <div class="uk-width-1-1 ${site.SiteType !== 1 ? "uk-hidden" : ""}" id="es-wordpress-wrap">
                             <label><input class="uk-checkbox" type="checkbox" name="install_wordpress" checked> WordPress</label>
+                        </div>
+                        <div class="uk-width-1-1" id="es-recreate-wrap">
+                            <label><input class="uk-checkbox" type="checkbox" name="recreate" checked> Recreate the pod after saving</label>
                         </div>
                     </div>
                     <div class="uk-flex uk-flex-right uk-margin-top" style="gap:8px">
@@ -93,6 +94,18 @@ export async function showEditSiteModal(site) {
     const startWrap = document.getElementById("es-start-command-wrap");
     const wordpressWrap = document.getElementById("es-wordpress-wrap");
 
+    const form = document.getElementById("edit-site-form");
+    const recreateWrap = document.getElementById("es-recreate-wrap");
+    const recreate = form.elements.recreate;
+
+    const updateRecreate = () => {
+        const type = Number(typeSelect.value);
+        const family = runtimeFamily(type);
+        const version = Number(form.elements[`${family}_version`]?.value);
+        recreate.disabled = type === 6 || (family && !runtimes.some(runtime => runtime.family === family && runtime.id === version));
+        recreateWrap.classList.toggle("uk-hidden", type === 6);
+    };
+
     modal.show();
 
     const updateVisibility = (t) => {
@@ -105,9 +118,11 @@ export async function showEditSiteModal(site) {
         wordpressWrap.classList.toggle("uk-hidden", t !== 1);
     };
     updateVisibility(site.SiteType);
+    updateRecreate();
     typeSelect.addEventListener("change", () => updateVisibility(parseInt(typeSelect.value)));
+    form.addEventListener("change", updateRecreate);
 
-    document.getElementById("edit-site-form").addEventListener("submit", async (e) => {
+    form.addEventListener("submit", async (e) => {
         e.preventDefault();
         const btn = e.target.querySelector('[type="submit"]');
         const orig = btn.innerHTML;
@@ -121,10 +136,20 @@ export async function showEditSiteModal(site) {
         if (siteType === 5) runtimeVersion = parseInt(fd.get("dotnet_version"));
         if (siteType === 7) runtimeVersion = parseInt(fd.get("python_version"));
 
+        const family = runtimeFamily(siteType);
+        const selected = family ? fd.get(`${family}_version`) : null;
+        if (family && !selected) {
+            toast.error("No active runtime versions are available for this site type");
+            btn.disabled = false;
+            btn.innerHTML = orig;
+            return;
+        }
+        const sameRuntime = site.Runtime && siteType === site.SiteType && site.Runtime?.family === family
+            && Number(selected) === site.Runtime.id;
         const body = {
-            php_version: parseInt(fd.get("php_version")) || 3,
+            php_version: family === "php" && !sameRuntime ? Number(selected) : undefined,
             site_type: siteType,
-            runtime_version: runtimeVersion,
+            runtime_version: sameRuntime ? undefined : runtimeVersion,
             start_command: fd.get("start_command")?.trim() || "",
         };
 
@@ -134,7 +159,7 @@ export async function showEditSiteModal(site) {
             await api.put(`/sites/${site.ID}`, body);
             modal.hide();
             document.getElementById("kp-edit-site-modal")?.remove();
-            if (siteType !== 6) {
+            if (fd.get("recreate") === "on") {
                 showProgressModal("Applying Changes", "Saving changes and recreating pod...");
                 try {
                     await api.post(`/sites/${site.ID}/recreate`, { install_wordpress: installWordPress });

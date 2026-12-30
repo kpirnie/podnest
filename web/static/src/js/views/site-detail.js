@@ -5,7 +5,7 @@
 "use strict";
 
 import { api } from '../api.js';
-import { escapeHtml, hideProgressModal, showCloneModal, showProgressModal, showRenameModal, statusBadge } from '../helpers.js';
+import { escapeHtml, hideProgressModal, runtimeNotice, showCloneModal, showProgressModal, showRenameModal, statusBadge } from '../helpers.js';
 import { showEditSiteModal } from '../modals/edit-site.js';
 import { router } from '../router.js';
 import { toast } from '../toast.js';
@@ -336,7 +336,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="restart" data-id="${id}" uk-tooltip="Restart the Site"><span uk-icon="refresh"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="flush" data-id="${id}" uk-tooltip="Flush the Caches"><span uk-icon="bolt"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="fix-permissions" data-id="${id}" aria-label="Fix Permissions" uk-tooltip="Fix Permissions"><span uk-icon="lock" aria-hidden="true"></span></button>
-                <button class="uk-button kp-btn-ghost kp-btn-sm kp-btn-recreate" id="sd-recreate" uk-tooltip="Recreate &amp; Update the Pod"><span uk-icon="history"></span></button>
+                <button class="uk-button kp-btn-ghost kp-btn-sm kp-btn-recreate" id="sd-recreate" ${runtimeNotice(site) ? "disabled" : ""} uk-tooltip="Recreate &amp; Update the Pod"><span uk-icon="history"></span></button>
                 <button class="uk-button kp-btn-ghost kp-btn-sm" id="sd-clone" uk-tooltip="Clone the Site"><span uk-icon="move"></span></button>
                 ` : ""}
                 <button class="uk-button kp-btn-ghost kp-btn-sm" id="sd-rename" uk-tooltip="Rename the Site"><span uk-icon="tag"></span></button>
@@ -344,6 +344,7 @@ export async function viewSiteDetail(root, { id, tab }, signal) {
             </div>
         </div>
  
+        ${runtimeNotice(site) ? `<div role="alert" class="uk-alert-${site.Runtime?.state === "deprecated" ? "warning" : "danger"}" uk-alert>${runtimeNotice(site)}</div>` : ""}
         ${isRP ? `
         <!-- tab pills (reverse proxy) -->
         <ul class="kp-tab-pills" id="kp-site-pills">

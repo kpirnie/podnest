@@ -110,7 +110,7 @@ document.addEventListener("click", async (e) => {
 
 /* -- bulk site actions ----------------------------------------------------- */
 document.addEventListener("kp:bulk-action", async (e) => {
-    const { action, ids } = e.detail;
+    const { action, ids, names } = e.detail;
     if (!ids.length) return;
 
     const labels = { start: "Starting", stop: "Stopping", restart: "Restarting", flush: "Flushing Caches", recreate: "Recreating" };
@@ -130,7 +130,13 @@ document.addEventListener("kp:bulk-action", async (e) => {
     if (failed === 0) {
         toast.success(`${action.charAt(0).toUpperCase() + action.slice(1)} complete for ${ids.length} site${ids.length !== 1 ? "s" : ""}`);
     } else {
-        toast.error(`${failed} of ${ids.length} sites failed — check logs`);
+        if (action === "recreate") {
+            const reasons = results.flatMap((result, i) => result.status === "rejected"
+                ? [`${names?.[i] || ids[i]}: ${result.reason.message}`] : []);
+            toast.error(reasons.join("\n"));
+        } else {
+            toast.error(`${failed} of ${ids.length} sites failed — check logs`);
+        }
     }
 
     if (["start", "stop", "restart", "recreate"].includes(action)) router.go("sites");

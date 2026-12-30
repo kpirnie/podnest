@@ -5,11 +5,20 @@
 "use strict";
 
 import { api } from '../api.js';
-import { hideProgressModal, showProgressModal } from '../helpers.js';
+import { hideProgressModal, runtimeFamily, runtimeOptions, showProgressModal } from '../helpers.js';
 import { router } from '../router.js';
 import { toast, } from '../toast.js';
 
-export function showCreateSiteModal() {
+export async function showCreateSiteModal() {
+    let runtimes;
+    try {
+        runtimes = await api.get("/sites/runtimes");
+        if (!runtimes) return;
+    } catch (err) {
+        toast.error(err.message);
+        return;
+    }
+
     const html = `
         <div id="kp-create-site-modal" uk-modal>
             <div class="uk-modal-dialog kp-modal uk-modal-body uk-width-large">
@@ -35,36 +44,25 @@ export function showCreateSiteModal() {
                         <div class="uk-width-1-2@s" id="cs-php-version-wrap">
                             <label class="kp-label">PHP Version</label>
                             <select class="uk-select kp-select" name="php_version">
-                                <option value="3" selected>PHP 8.2</option>
-                                <option value="4">PHP 8.3</option>
-                                <option value="5">PHP 8.4</option>
-                                <option value="6">PHP 8.5</option>
+                                ${runtimeOptions(runtimes, "php")}
                             </select>
                         </div>
                         <div class="uk-width-1-2@s uk-hidden" id="cs-node-version-wrap">
                             <label class="kp-label">Node.js Version</label>
                             <select class="uk-select kp-select" name="node_version">
-                                <option value="2" selected>Node 22 (LTS)</option>
-                                <option value="4">Node 24</option>
-                                <option value="5">Node 25</option>
-                                <option value="6">Node 26</option>
+                                ${runtimeOptions(runtimes, "node")}
                             </select>
                         </div>
                         <div class="uk-width-1-2@s uk-hidden" id="cs-dotnet-version-wrap">
                             <label class="kp-label">.NET Version</label>
                             <select class="uk-select kp-select" name="dotnet_version">
-                                <option value="1">.NET 8.0 (LTS)</option>
-                                <option value="2">.NET 9.0</option>
-                                <option value="3" selected>.NET 10.0 (LTS)</option>
+                                ${runtimeOptions(runtimes, "dotnet")}
                             </select>
                         </div>
                         <div class="uk-width-1-2@s uk-hidden" id="cs-python-version-wrap">
                             <label class="kp-label">Python Version</label>
                             <select class="uk-select kp-select" name="python_version">
-                                <option value="1">Python 3.11</option>
-                                <option value="2">Python 3.12</option>
-                                <option value="3">Python 3.13</option>
-                                <option value="4" selected>Python 3.14</option>
+                                ${runtimeOptions(runtimes, "python")}
                             </select>
                         </div>
                         <div class="uk-width-1-1 uk-hidden" id="cs-start-command-wrap">
@@ -134,6 +132,13 @@ export function showCreateSiteModal() {
         if (siteType === 5) runtimeVersion = parseInt(fd.get("dotnet_version"));
         if (siteType === 7) runtimeVersion = parseInt(fd.get("python_version"));
 
+        const family = runtimeFamily(siteType);
+        if (family && !fd.get(`${family}_version`)) {
+            toast.error("No active runtime versions are available for this site type");
+            btn.disabled = false;
+            btn.innerHTML = orig;
+            return;
+        }
         const body = {
             name: fd.get("name").trim(),
             php_version: parseInt(fd.get("php_version")) || 3,

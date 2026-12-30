@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"podnest/internal/logger"
+	"podnest/internal/models"
 )
 
 // GetSetting retrieves a single setting value by key, returning an empty string if not found
@@ -163,6 +164,11 @@ func SetTrustedProxiesCustom(db *sql.DB, value string) error {
 
 // SetSettings applies a settings import atomically.
 func SetSettings(database *sql.DB, values map[string]string) error {
+	return ImportSettings(database, values, nil)
+}
+
+// ImportSettings saves settings and runtime identities in one transaction.
+func ImportSettings(database *sql.DB, values map[string]string, runtimes []models.Runtime) error {
 	tx, err := database.Begin()
 	if err != nil {
 		return err
@@ -180,5 +186,37 @@ func SetSettings(database *sql.DB, values map[string]string) error {
 			return err
 		}
 	}
+	for _, runtime := range runtimes {
+		if err := mergeRuntime(tx, runtime); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// ExportSettings reads the selected settings and optional catalog from one snapshot.
+func ExportSettings(database *sql.DB, keys []string, catalog bool) (map[string]string, []models.Runtime, error) {
+	tx, err := database.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+
+	values := make(map[string]string, len(keys))
+	for _, key := range keys {
+		var value string
+		err := tx.QueryRow(`SELECT value FROM kppn_settings WHERE key=?`, key).Scan(&value)
+		if err != nil && err != sql.ErrNoRows {
+			return nil, nil, err
+		}
+		values[key] = value
+	}
+	var runtimes []models.Runtime
+	if catalog {
+		runtimes, err = listRuntimes(tx.Query, false)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return values, runtimes, tx.Commit()
 }

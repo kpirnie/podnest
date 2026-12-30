@@ -46,14 +46,6 @@ const (
 	RoleAdmin   = 99
 )
 
-// php versions
-var PHPVersionMap = map[int]string{
-	3: "8.2",
-	4: "8.3",
-	5: "8.4",
-	6: "8.5",
-}
-
 // site statuses
 const (
 	StatusRunning    = 1
@@ -100,29 +92,6 @@ const (
 	ConfigProxyCache = 6
 	ConfigSMTP       = 7
 )
-
-// node versions
-var NodeVersionMap = map[int]string{
-	2: "22",
-	4: "24",
-	5: "25",
-	6: "26",
-}
-
-// .NET versions
-var DotNetVersionMap = map[int]string{
-	1: "8.0",
-	2: "9.0",
-	3: "10.0",
-}
-
-// python versions
-var PythonVersionMap = map[int]string{
-	1: "3.11",
-	2: "3.12",
-	3: "3.13",
-	4: "3.14",
-}
 
 // internal service ports
 const (
@@ -261,6 +230,7 @@ type Site struct {
 	SiteStatus     int
 	SiteType       int
 	RuntimeVersion *int
+	Runtime        *Runtime `json:"Runtime,omitempty"`
 	StartCommand   string
 	PMAPort        int
 	Created        time.Time
@@ -514,84 +484,10 @@ func GenerateSessionID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// PHPImage returns the ghcr.io/kpirnie/php FPM Alpine image for a given
-// php_version int; shared by WordPress and plain PHP sites
-func PHPImage(phpVersion int) string {
-	ver, ok := PHPVersionMap[phpVersion]
-	if !ok {
-		ver = "8.2"
-	}
-	return ImgPHPBase + ver + "-latest"
-}
-
-// PHPOnlyImage returns the PHP image for plain PHP sites; an alias of
-// PHPImage since both site types share the ghcr.io/kpirnie/php image
-func PHPOnlyImage(phpVersion int) string {
-	return PHPImage(phpVersion)
-}
-
-// NodeImage returns the node alpine image for a given runtime_version int
-func NodeImage(version int) string {
-	ver, ok := NodeVersionMap[version]
-	if !ok {
-		ver = "22"
-	}
-	logger.Debug("Generated Node.js image tag")
-	return ImgNode + ver + "-alpine"
-}
-
-// DotNetImage returns the aspnet image for a given runtime_version int
-func DotNetImage(version int) string {
-	ver, ok := DotNetVersionMap[version]
-	if !ok {
-		ver = "8.0"
-	}
-	logger.Debug("Generated .NET image tag")
-	return ImgDotNet + ver
-}
-
-// PythonImage returns the python slim image for a given runtime_version int
-func PythonImage(version int) string {
-	ver, ok := PythonVersionMap[version]
-	if !ok {
-		ver = "3.14"
-	}
-	logger.Debug("Generated Python image tag")
-	return ImgPython + ver + "-slim"
-}
-
 // StatusLabel returns the string label for a site_status int
 func StatusLabel(status int) string {
 	if label, ok := SiteStatusMap[status]; ok {
 		return label
 	}
 	return "unknown"
-}
-
-// RuntimeImage returns the appropriate runtime image for a site type
-func RuntimeImage(site *Site) string {
-
-	// Determine the image based on the site type and runtime version
-	switch site.SiteType {
-	case SiteTypeWordPress:
-		return PHPImage(site.PHPVersion)
-	case SiteTypePHP:
-		return PHPOnlyImage(site.PHPVersion)
-	case SiteTypeNode:
-		if site.RuntimeVersion != nil {
-			return NodeImage(*site.RuntimeVersion)
-		}
-		return NodeImage(2)
-	case SiteTypeDotNet:
-		if site.RuntimeVersion != nil {
-			return DotNetImage(*site.RuntimeVersion)
-		}
-		return DotNetImage(1)
-	case SiteTypePython:
-		if site.RuntimeVersion != nil {
-			return PythonImage(*site.RuntimeVersion)
-		}
-		return PythonImage(4)
-	}
-	return ""
 }

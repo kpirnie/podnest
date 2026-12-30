@@ -21,7 +21,7 @@ func images(site *models.Site) []string {
 		models.ImgDB,
 		models.ImgRedis,
 		models.ImgPMA,
-		models.RuntimeImage(site),
+		site.Runtime.Image(),
 	}
 }
 
@@ -43,7 +43,7 @@ func CreateRuntime(ctx context.Context, client modules.PodmanClient, cfg modules
 
 	appCfg := modules.ContainerConfig{
 		Name:       modules.ContainerName(cfg.Site.Name, "app"),
-		Image:      models.RuntimeImage(cfg.Site),
+		Image:      cfg.Site.Runtime.Image(),
 		PodName:    podName,
 		User:       fmt.Sprintf("%d:%d", cfg.SiteUID, cfg.SiteUID),
 		WorkingDir: "/app",

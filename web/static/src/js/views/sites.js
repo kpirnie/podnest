@@ -5,7 +5,7 @@
 "use strict";
 
 import { api } from '../api.js';
-import { cardRow, emptyState, siteTypeLabel, statusBadge, versionLabel } from '../helpers.js';
+import { cardRow, emptyState, runtimeNotice, siteTypeLabel, statusBadge, versionLabel } from '../helpers.js';
 import { showCreateSiteModal } from '../modals/create-site.js';
 import { loadChartJS } from './site-stats.js';
 
@@ -213,7 +213,7 @@ function siteListCard(site, allSites = []) {
             <!-- row checkbox + name -->
             <div class="kp-list-card-header">
                 <input class="uk-checkbox kp-site-row-check" type="checkbox"
-                       data-site-id="${site.ID}" data-site-type="${site.SiteType}">
+                       data-site-id="${site.ID}" data-site-type="${site.SiteType}" data-site-name="${site.Name}">
                 <a class="kp-site-row-name" href="javascript:void(0)"
                    data-action="manage" data-id="${site.ID}">${site.Name}</a>
             </div>
@@ -281,7 +281,7 @@ function siteListCard(site, allSites = []) {
                 <span class="kp-list-card-spacer"></span>
                 ${!isRP ? `
                 <button class="uk-button kp-btn-ghost kp-btn-sm kp-btn-recreate"
-                        data-action="recreate" data-id="${site.ID}"
+                        data-action="recreate" data-id="${site.ID}" ${runtimeNotice(site) ? `disabled title="${runtimeNotice(site)}"` : ""}
                         uk-tooltip="Recreate Pod">
                     <span uk-icon="icon: cloud-download;"></span>
                 </button>
@@ -333,7 +333,7 @@ export function siteCard(site, allSites = []) {
                 <button class="uk-button kp-btn-secondary kp-btn-sm" data-action="restart" data-id="${site.ID}" uk-tooltip="Restart the Site"><span uk-icon="icon: refresh;"></span></button>
                 <button class="uk-button kp-btn-secondary kp-btn-sm" data-action="flush" data-id="${site.ID}" title="Flush cache" uk-tooltip="Flush the Caches"><span uk-icon="icon: bolt;"></span></button>
                 <div class="kp-site-actions-break"></div>
-                <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="recreate" data-id="${site.ID}" title="Recreate pod" uk-tooltip="Recreate the Pod"><span uk-icon="icon: cloud-download;"></span></button>
+                <button class="uk-button kp-btn-ghost kp-btn-sm" data-action="recreate" data-id="${site.ID}" ${runtimeNotice(site) ? `disabled title="${runtimeNotice(site)}"` : ""} uk-tooltip="Recreate the Pod"><span uk-icon="icon: cloud-download;"></span></button>
                 ` : ""}
                 ${canDeleteSite(site) ? `<button class="uk-button kp-btn-ghost kp-btn-sm" data-action="delete" data-id="${site.ID}" title="Delete" uk-tooltip="Delete the Site"><span uk-icon="icon: trash;"></span></button>` : ""}
             </div>
@@ -456,9 +456,11 @@ function wireBulkSelection() {
     ["bulk-start","bulk-stop","bulk-restart","bulk-flush","bulk-recreate"].forEach(action => {
         const btnId = action.replace("bulk-","");
         document.getElementById(action)?.addEventListener("click", () => {
-            const ids = getChecked().filter(cb => cb.dataset.siteType !== "6").map(cb => cb.dataset.siteId);
+            const selected = getChecked().filter(cb => cb.dataset.siteType !== "6");
+            const ids = selected.map(cb => cb.dataset.siteId);
+            const names = selected.map(cb => cb.dataset.siteName);
             document.dispatchEvent(new CustomEvent("kp:bulk-action", {
-                detail: { action: btnId, ids }
+                detail: { action: btnId, ids, names }
             }));
         });
     });
@@ -479,9 +481,11 @@ function wireBulkSelection() {
         document.getElementById(`bulk-mobile-${action}`)?.addEventListener("click", (e) => {
             e.preventDefault();
             mobileDropdown.hidden = true;
-            const ids = getChecked().filter(cb => cb.dataset.siteType !== "6").map(cb => cb.dataset.siteId);
+            const selected = getChecked().filter(cb => cb.dataset.siteType !== "6");
+            const ids = selected.map(cb => cb.dataset.siteId);
+            const names = selected.map(cb => cb.dataset.siteName);
             document.dispatchEvent(new CustomEvent("kp:bulk-action", {
-                detail: { action, ids }
+                detail: { action, ids, names }
             }));
         });
     });
