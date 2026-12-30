@@ -701,18 +701,24 @@ async function loadRuntimeSettings(panel, signal) {
     try {
         const runtimes = await api.get("/settings/runtimes");
         if (signal?.aborted || !runtimes) return;
+        const grid = document.createElement("div");
+        grid.className = "uk-grid-small uk-child-width-1-2@m";
+        grid.setAttribute("uk-grid", "");
         for (const [family, label] of Object.entries(runtimeFamilies)) {
-            renderRuntimeCard(panel, family, label, runtimes, signal);
+            renderRuntimeCard(grid, family, label, runtimes, signal);
         }
+        panel.replaceChildren(grid);
     } catch (err) {
         if (!signal?.aborted) panel.innerHTML = errorState(err.message);
     }
 }
 
 function renderRuntimeCard(panel, family, label, runtimes, signal) {
+    const column = document.createElement("div");
+    column.dataset.family = family;
     const card = document.createElement("div");
-    card.className = "kp-card uk-padding-small uk-margin-small-bottom";
-    card.dataset.family = family;
+    card.className = "kp-card uk-padding-small";
+    column.append(card);
     const entries = runtimes.filter(runtime => runtime.family === family && runtime.state !== "removed");
     card.innerHTML = `
         <div class="uk-flex uk-flex-between uk-flex-middle uk-margin-small-bottom">
@@ -740,8 +746,8 @@ function renderRuntimeCard(panel, family, label, runtimes, signal) {
         </form>`;
 
     const current = panel.querySelector(`[data-family="${family}"]`);
-    if (current) current.replaceWith(card);
-    else panel.append(card);
+    if (current) current.replaceWith(column);
+    else panel.append(column);
 
     const form = card.querySelector("form");
     const url = `/settings/runtimes/${family}`;
