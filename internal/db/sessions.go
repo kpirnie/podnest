@@ -5,6 +5,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"time"
 
@@ -77,6 +78,22 @@ func GetSession(db *sql.DB, id string) (*models.Session, error) {
 	// log the successful retrieval of the session for debugging purposes
 	logger.Debug("Retrieved session for user %d", s.UID)
 	return s, err
+}
+
+// SessionCanAccessSite checks the current session and site grant in one snapshot.
+func SessionCanAccessSite(ctx context.Context, database *sql.DB, sessionID string, siteID int64, siteName string) (bool, error) {
+	var allowed bool
+	err := database.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM kppn_sessions AS session
+			JOIN kppn_users AS user ON user.id = session.uid
+			JOIN kppn_sites AS site ON site.id = ? AND site.name = ?
+			WHERE session.id = ? AND session.expires_at > datetime('now') AND user.blocked = 0
+				AND (user.role = ? OR site.uid = user.id OR EXISTS (
+					SELECT 1 FROM kppn_site_managers WHERE site_id = site.id AND uid = user.id
+				))
+		)`, siteID, siteName, hashToken(sessionID), models.RoleAdmin).Scan(&allowed)
+	return allowed, err
 }
 
 // DeleteSession removes a session by token (logout)

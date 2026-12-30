@@ -158,7 +158,7 @@ func (s *Server) routes() http.Handler {
 	logsHandler.RegisterRoutes(api)
 
 	// container health streaming + per-container restart
-	healthHandler := &health.Handler{Cache: s.stats, Podman: s.podman, Resolve: sitesHandler.ResolveSite, ResolveMutation: sitesHandler.ResolveSiteMutation}
+	healthHandler := &health.Handler{DB: s.cfg.DB, Cache: s.stats, Podman: s.podman, Resolve: sitesHandler.ResolveSite, ResolveMutation: sitesHandler.ResolveSiteMutation}
 	healthHandler.RegisterRoutes(api)
 
 	// wpcli

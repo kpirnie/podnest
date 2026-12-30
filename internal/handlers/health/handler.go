@@ -7,11 +7,13 @@ package health
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"time"
 
 	"podnest/internal/apiutil"
+	"podnest/internal/auth"
 	"podnest/internal/logger"
 	"podnest/internal/models"
 	"podnest/internal/modules"
@@ -34,6 +36,7 @@ type ContainerRestarter interface {
 
 // Handler handles container health streaming and per-container restart routes.
 type Handler struct {
+	DB      *sql.DB
 	Cache   HealthCache
 	Podman  ContainerRestarter
 	Resolve modules.SiteResolver
@@ -73,6 +76,12 @@ func (h *Handler) apiHealthStream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	access, stop := auth.WatchSiteStream(h.DB, r, site, conn.Close)
+	defer stop()
+	if access.Err() != nil {
+		return
+	}
+
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	})
@@ -95,7 +104,6 @@ func (h *Handler) apiHealthStream(w http.ResponseWriter, r *http.Request) {
 	defer pingTicker.Stop()
 
 	podName := podman.PodName(site.Name)
-	ctx := r.Context()
 
 	var (
 		last    []byte
@@ -131,7 +139,7 @@ func (h *Handler) apiHealthStream(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-access.Done():
 			return
 		case <-done:
 			return

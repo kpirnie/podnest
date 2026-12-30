@@ -100,10 +100,16 @@ func (h *Handler) apiSiteLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	access, stop := auth.WatchSiteStream(h.DB, r, site, conn.Close)
+	defer stop()
+	if access.Err() != nil {
+		return
+	}
+
 	// start a ping ticker to detect dead clients
 
 	containerName := podman.ContainerName(site.Name, container)
-	ctx := keepalive(r.Context(), conn)
+	ctx := keepalive(access, conn)
 	path := fmt.Sprintf(
 		"/v4.0.0/libpod/containers/%s/logs?follow=true&stdout=true&stderr=true&tail=%d",
 		containerName, tail,
@@ -206,6 +212,12 @@ func (h *Handler) apiSiteWAFLog(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	access, stop := auth.WatchSiteStream(h.DB, r, site, conn.Close)
+	defer stop()
+	if access.Err() != nil {
+		return
+	}
+
 	// start a ping ticker to detect dead clients
 
 	// all sites write WAF events to their per-site log regardless of type
@@ -216,7 +228,7 @@ func (h *Handler) apiSiteWAFLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wafLogPath := siteDir + "/logs/waf.log"
-	ctx := keepalive(r.Context(), conn)
+	ctx := keepalive(access, conn)
 
 	// if the per-site waf.log doesn't exist yet, start live tail with no initial lines
 	initial, tailErr := tailLogLines(wafLogPath, tail)
@@ -380,6 +392,12 @@ func (h *Handler) apiSiteProxyLog(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	access, stop := auth.WatchSiteStream(h.DB, r, site, conn.Close)
+	defer stop()
+	if access.Err() != nil {
+		return
+	}
+
 	// start a ping ticker to detect dead clients
 
 	// all sites write to per-site access.log — no domain filtering needed
@@ -390,7 +408,7 @@ func (h *Handler) apiSiteProxyLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	logPath := siteDir + "/logs/access.log"
-	ctx := keepalive(r.Context(), conn)
+	ctx := keepalive(access, conn)
 
 	// send initial tail; if the file doesn't exist yet return no entries
 	initial, tailErr := tailLogLines(logPath, tail)

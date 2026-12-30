@@ -237,6 +237,12 @@ func (h *Handler) apiSitePodStats(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	access, stop := auth.WatchSiteStream(h.DB, r, site, conn.Close)
+	defer stop()
+	if access.Err() != nil {
+		return
+	}
+
 	// roles included in pod stats (app container excluded per spec)
 	roles := statsRoles(site.SiteType)
 	names := make([]string, len(roles))
@@ -271,6 +277,8 @@ func (h *Handler) apiSitePodStats(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
+		case <-access.Done():
+			return
 		case <-done:
 			logger.Debug("stats: ws pod stream closed for site %d", site.ID)
 			return
