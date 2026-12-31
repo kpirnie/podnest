@@ -52,6 +52,12 @@ func (m *Manager) Purge(siteID int64) {
 	}
 }
 
+// PurgeAll drops every response cache store, preventing in-flight responses
+// from repopulating caches invalidated by a permission change.
+func (m *Manager) PurgeAll() {
+	m.stores.Clear()
+}
+
 // Refresh installs the settings for every site from the raw config maps. Existing
 // stores are kept untouched unless their site is now disabled (purged), has a
 // lower memory cap (shrunk) or no longer exists (removed).

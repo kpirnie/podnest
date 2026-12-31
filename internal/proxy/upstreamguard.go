@@ -209,13 +209,20 @@ func (p *Proxy) loadUpstreamGuard(ctx context.Context, refresh bool) (*upstreamG
 
 // invalidateUpstreamGuard drops the current guard so the next check rebuilds it.
 func (p *Proxy) invalidateUpstreamGuard() {
+	// prevent an in-flight rebuild from restoring stale permissions
+	p.guardMu.Lock()
+	defer p.guardMu.Unlock()
+
 	p.guard.Store(nil)
 }
 
-// InvalidateUpstreamGuard drops the current guard so the next check rebuilds
-// it. Call it whenever site manager assignments change.
+// InvalidateUpstreamGuard invalidates ownership data and cached responses.
+// Call it whenever site manager assignments change.
 func (p *Proxy) InvalidateUpstreamGuard() {
 	p.invalidateUpstreamGuard()
+
+	// cached responses may contain content from a previously authorized site
+	p.respCache.PurgeAll()
 }
 
 // checkUpstream refuses foreign sites and restricted destinations unless
