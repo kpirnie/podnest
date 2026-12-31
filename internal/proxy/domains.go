@@ -5,12 +5,24 @@
 package proxy
 
 import (
-	"podnest/internal/logger"
 	"strings"
+
+	"podnest/internal/db"
+	"podnest/internal/logger"
+	"podnest/internal/models"
 )
 
 // AddDomain inserts a domain→port+siteID mapping into the cache atomically.
 func (p *Proxy) AddDomain(domain string, port int, siteID int64, siteName string) {
+	// reverse proxy sites have no published container port —
+	// never fall back to their reserved database port
+	if port > 0 {
+		site, err := db.GetSiteByID(p.database, siteID)
+		if err != nil || site == nil || site.SiteType == models.SiteTypeReverseProxy {
+			port = 0
+		}
+	}
+
 	p.swapCache(func(cur map[string]domainEntry) map[string]domainEntry {
 		next := make(map[string]domainEntry, len(cur)+1)
 		for k, v := range cur {

@@ -229,9 +229,13 @@ func GetSitePortByDomain(database *sql.DB, domain string) (int, error) {
 // Used to warm the proxy domain cache on startup.
 func GetAllDomainEntries(database *sql.DB) (map[string]DomainEntry, error) {
 	rows, err := database.Query(`
-		SELECT d.domain, s.port, s.id, s.name
+		SELECT d.domain,
+			CASE WHEN s.site_type = ? THEN 0 ELSE s.port END,
+			s.id, s.name
 		FROM kppn_domains d
-		JOIN kppn_sites s ON s.id = d.siteid`)
+		JOIN kppn_sites s ON s.id = d.siteid`,
+		models.SiteTypeReverseProxy,
+	)
 	if err != nil {
 		logger.Error("GetAllDomainEntries: failed to query: %v", err)
 		return nil, err

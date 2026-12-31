@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -910,6 +911,15 @@ func (p *Proxy) getOrCreateRPProxy(target *url.URL, passHost bool, transport *ht
 	key := target.String() + fmt.Sprintf("|ph=%v|v=%v", passHost, verify)
 	if rp, ok := p.rpProxyCache.Load(key); ok {
 		return rp.(*httputil.ReverseProxy)
+	}
+
+	// hostname upstreams must pass the dial guard on every request —
+	// a shared connection could have been authorized for another site
+	if _, err := netip.ParseAddrPort(upstreamTLSKey(target)); err != nil {
+		transport = transport.Clone()
+		transport.DisableKeepAlives = true
+		transport.Protocols = new(http.Protocols)
+		transport.Protocols.SetHTTP1(true)
 	}
 
 	rp := newReverseProxy(target, transport, passHost, p.realClientIP)

@@ -214,8 +214,8 @@ func resetReplayBody(r *http.Request, body []byte) {
 }
 
 // newReverseProxy creates a fully transparent httputil.ReverseProxy for the given target.
-// transport is the shared pool passed in from Proxy.rpTransport — not created here —
-// so idle connections are reused across all RP upstream sites rather than siloed per-URL.
+// transport is supplied by the proxy — IP-literal upstreams reuse pooled
+// connections while hostname upstreams require a guarded dial per request.
 func newReverseProxy(target *url.URL, transport *http.Transport, passHost bool, clientIPFor func(*http.Request) string) *httputil.ReverseProxy {
 
 	// return the proxy
