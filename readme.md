@@ -28,7 +28,7 @@ The built-in reverse proxy obtains both ECDSA P-384 and RSA 4096 certificates fr
 
 **Supported site types:**
 
-| Type | Runtimes Available |
+| Type | Default Runtime Versions |
 | --- | --- |
 | WordPress | PHP 8.2, 8.3, 8.4, 8.5 |
 | PHP | PHP 8.2, 8.3, 8.4, 8.5 |
@@ -37,6 +37,8 @@ The built-in reverse proxy obtains both ECDSA P-384 and RSA 4096 certificates fr
 | .NET | .NET 8.0, 9.0, 10.0 |
 | Python | Python 3.11, 3.12, 3.13, 3.14 |
 | Reverse Proxy | Routes to an upstream URL — no pod provisioned |
+
+**Configurable runtimes** — Administrators can add, deprecate, reactivate, and remove PHP, Node.js, .NET, and Python versions directly through **Settings → Runtimes** without requiring a PodNest update, provided the corresponding container image is available. Existing sites retain their configured runtime, while new provisioning and site recreation require an active runtime version.
 
 All sites share a single global SFTP container for file management. The same container also backs a per-site web file manager — browse, upload, download, in-browser text editing, and permission changes scoped to each site's `html` directory, performed as the site's own user. A global Fail2Ban container monitors SFTP access and the built-in reverse proxy, and automatically bans offending IPs.
 
