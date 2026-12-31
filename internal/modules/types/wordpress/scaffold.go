@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -234,6 +235,108 @@ require_once ABSPATH . 'wp-settings.php';
 		salt(), salt(), salt(), salt(),
 		redisPass,
 	)
+}
+
+// ErrConversionNotEmpty indicates that an existing application cannot be safely converted.
+var ErrConversionNotEmpty = errors.New("site contains files but is not a recognized WordPress installation")
+
+// PrepareConversion prepares an existing PHP site for WordPress without overwriting its application files.
+func PrepareConversion(dir string, site *models.Site, siteUID int) error {
+
+	htmlDir := filepath.Join(dir, "html")
+	info, err := os.Lstat(htmlDir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("invalid site html directory")
+	}
+
+	entries, err := os.ReadDir(htmlDir)
+	if err != nil {
+		return err
+	}
+
+	// Preserve an existing WordPress installation.
+	if len(entries) > 0 {
+		root, err := os.OpenRoot(htmlDir)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+
+		for _, name := range []string{
+			"wp-config.php",
+			"wp-load.php",
+			"wp-settings.php",
+			"wp-admin/index.php",
+			"wp-includes/version.php",
+		} {
+			info, err := root.Stat(name)
+			if err != nil || !info.Mode().IsRegular() {
+				return ErrConversionNotEmpty
+			}
+		}
+
+		return WriteSSOPlugin(dir)
+	}
+
+	// Reuse the site's existing database and Redis credentials.
+	credentials := make(map[string]string)
+	for _, key := range []string{"DB_USER", "DB_PASS", "REDIS_PASS"} {
+		value, err := fileutil.ReadEnvValue(filepath.Dir(dir), site.Name, key)
+		if err != nil {
+			return err
+		}
+		if value == "" {
+			return fmt.Errorf("missing site credential %s", key)
+		}
+		credentials[key] = value
+	}
+
+	// Stage WordPress privately so a failed download cannot damage the live site.
+	stageDir, err := os.MkdirTemp(dir, ".wordpress-conversion-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stageDir)
+
+	stagedHTML := filepath.Join(stageDir, "html")
+	if err := os.Mkdir(stagedHTML, 0755); err != nil {
+		return err
+	}
+
+	if err := DownloadWordPress(stagedHTML, siteUID); err != nil {
+		return fmt.Errorf("download WordPress: %w", err)
+	}
+
+	wpConfig := GenerateWPConfig(site.Name, credentials["DB_USER"], credentials["DB_PASS"], credentials["REDIS_PASS"])
+	wpConfigPath := filepath.Join(stagedHTML, "wp-config.php")
+
+	if err := os.WriteFile(wpConfigPath, []byte(wpConfig), 0640); err != nil {
+		return err
+	}
+	if err := os.Chown(wpConfigPath, siteUID, siteUID); err != nil {
+		return err
+	}
+	if err := os.Chown(stagedHTML, siteUID, siteUID); err != nil {
+		return err
+	}
+	if err := os.Chmod(stagedHTML, os.ModeSetgid|0775); err != nil {
+		return err
+	}
+
+	if err := WriteSSOPlugin(dir); err != nil {
+		return err
+	}
+
+	// Atomically publish the installation. Rename refuses a non-empty destination,
+	// protecting files added to the site during the download.
+	if err := os.Rename(stagedHTML, htmlDir); err != nil {
+		return fmt.Errorf("publish WordPress installation: %w", err)
+	}
+
+	return nil
 }
 
 // DownloadWordPress extracts the latest WordPress release into htmlDir on a fresh

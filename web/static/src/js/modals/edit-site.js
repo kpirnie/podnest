@@ -175,7 +175,7 @@ export async function showEditSiteModal(site) {
     };
 
     try {
-      await api.put(`/sites/${site.ID}`, body);
+      await api.put(`/sites/${site.ID}`, body, site.SiteType === 2 && siteType === 1 ? 360000 : undefined);
       modal.hide();
       document.getElementById("kp-edit-site-modal")?.remove();
       if (fd.get("recreate") === "on") {

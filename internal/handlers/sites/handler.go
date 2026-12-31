@@ -768,6 +768,26 @@ func (h *Handler) apiUpdateSite(w http.ResponseWriter, r *http.Request) {
 		proposed.Runtime = runtime
 	}
 
+	// Prepare WordPress before committing the PHP-to-WordPress type change.
+	if site.SiteType == models.SiteTypePHP && newType == models.SiteTypeWordPress {
+		siteDir, err := fileutil.SiteDir(h.sitesBase(), site.Name)
+		if err != nil {
+			apiutil.Error(w, http.StatusBadRequest, err)
+			return
+		}
+
+		if err := wordpress.PrepareConversion(siteDir, site, sftp.UIDForSite(site.ID)); err != nil {
+			if errors.Is(err, wordpress.ErrConversionNotEmpty) {
+				apiutil.Error(w, http.StatusConflict, err)
+				return
+			}
+
+			logger.Error("failed to prepare WordPress conversion for site %s: %v", site.Name, err)
+			apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not prepare WordPress conversion")
+			return
+		}
+	}
+
 	site.SiteType = newType
 	site.PHPVersion = newPHP
 	site.RuntimeVersion = newRuntime
