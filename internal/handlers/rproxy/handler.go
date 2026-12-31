@@ -111,7 +111,7 @@ func (h *Handler) apiUpdateRPRoutes(w http.ResponseWriter, r *http.Request) {
 			var dnsErr *net.DNSError
 			switch {
 			case errors.Is(err, proxy.ErrForeignUpstream):
-				apiutil.ErrorMsg(w, http.StatusForbidden, "upstream targets a site you do not own: ")
+				apiutil.ErrorMsg(w, http.StatusForbidden, "upstream destination is not permitted")
 			case errors.As(err, &dnsErr):
 				apiutil.ErrorMsg(w, http.StatusBadRequest, "upstream host could not be resolved: ")
 			default:

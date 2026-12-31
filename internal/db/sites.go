@@ -5,6 +5,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"time"
@@ -199,6 +200,31 @@ func CanAccessSite(db *sql.DB, siteID, uid int64) (bool, error) {
 	// return true if the count is greater than 0 (indicating owner or assigned manager), along with any error that occurred during the query, and log the site ID, user ID, and access result for debugging purposes
 	logger.Debug("CanAccessSite: site ID %d is accessible by user ID %d: %v", siteID, uid, count > 0)
 	return count > 0, err
+}
+
+// IsAdminExclusiveSite reports whether a site belongs to an active administrator
+// and has no assigned managers.
+func IsAdminExclusiveSite(ctx context.Context, db *sql.DB, siteID int64) (bool, error) {
+	var allowed bool
+
+	err := db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM kppn_sites s
+			JOIN kppn_users u ON u.id = s.uid
+			WHERE s.id = ? AND u.role = ? AND u.blocked = 0
+			AND NOT EXISTS (
+				SELECT 1 FROM kppn_site_managers m WHERE m.site_id = s.id
+			)
+		)`, siteID, models.RoleAdmin,
+	).Scan(&allowed)
+
+	if err != nil {
+		logger.Error("IsAdminExclusiveSite: failed to check site %d: %v", siteID, err)
+		return false, err
+	}
+
+	return allowed, nil
 }
 
 // PortInUse returns true if the given port is already registered on any site column

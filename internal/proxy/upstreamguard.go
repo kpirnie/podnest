@@ -17,6 +17,7 @@ import (
 
 	"podnest/internal/db"
 	"podnest/internal/logger"
+	"podnest/internal/models"
 	"podnest/internal/podman"
 )
 
@@ -24,9 +25,12 @@ import (
 // the dialer knows whose upstream it is connecting to.
 type upstreamSiteKey struct{}
 
-// ErrForeignUpstream is returned when an upstream resolves to an address or
-// port belonging to a site owned by a different user.
-var ErrForeignUpstream = errors.New("upstream targets another owner's site")
+// ErrForeignUpstream is returned when an upstream targets another owner's
+// site or a restricted network destination without authorization.
+var ErrForeignUpstream = errors.New("upstream destination is not permitted")
+
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+var reservedLocalSpace = netip.MustParsePrefix("0.0.0.0/8")
 
 const (
 	guardMaxAge    = 30 * time.Second
@@ -65,35 +69,43 @@ func sharesPrincipal(a, b []int64) bool {
 	return false
 }
 
-// check reports whether addr belongs to a site that shares no principal with
-// siteID, and whether the guard had enough data to decide. An unknown siteID
-// is reported as foreign so a guard that still misses it after a rebuild fails
-// closed.
+// check reports whether an upstream is foreign and whether the guard has
+// enough ownership data to decide. Unowned internal destinations require
+// explicit administrator authorization.
 func (g *upstreamGuard) check(siteID int64, addr netip.AddrPort) (foreign, known bool) {
 	owners, ok := g.siteOwners[siteID]
 	if !ok {
 		return true, false
 	}
 
+	ip := addr.Addr().Unmap().WithZone("")
+	if !ip.IsValid() {
+		return true, true
+	}
+
 	// site web and pma ports are only published on the host gateway
-	ip := addr.Addr().Unmap()
-	if ip.IsLoopback() || ip.IsUnspecified() || ip == g.gateway {
+	if ip == g.gateway {
 		portOwners, ok := g.portOwners[int(addr.Port())]
 		if !ok {
-			return false, false
+			return true, false
 		}
 		return !sharesPrincipal(owners, portOwners), true
 	}
 
-	// any port inside a site network — redis, mariadb, php, web — belongs to that site
+	// any port inside a site network belongs to that site
 	for _, s := range g.subnets {
 		if s.prefix.Contains(ip) {
 			return !sharesPrincipal(owners, s.owners), true
 		}
 	}
 
-	// site networks are always private, so a public miss is conclusive
-	return false, !ip.IsPrivate()
+	// prevent unowned internal destinations from bypassing tenant isolation
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() ||
+		sharedAddressSpace.Contains(ip) || reservedLocalSpace.Contains(ip) {
+		return true, false
+	}
+
+	return false, true
 }
 
 // buildUpstreamGuard loads site ownership and manager assignments from the
@@ -116,7 +128,7 @@ func (p *Proxy) buildUpstreamGuard(ctx context.Context) (*upstreamGuard, error) 
 		built:      time.Now(),
 	}
 	if gw, err := netip.ParseAddr(p.hostGateway); err == nil {
-		g.gateway = gw.Unmap()
+		g.gateway = gw.Unmap().WithZone("")
 	}
 
 	netOwners := make(map[string][]int64, len(sites))
@@ -128,6 +140,12 @@ func (p *Proxy) buildUpstreamGuard(ctx context.Context) (*upstreamGuard, error) 
 		principals = append(principals, managers[s.ID]...)
 
 		g.siteOwners[s.ID] = principals
+
+		// reverse proxy sites reserve a database port but publish no containers
+		if s.SiteType == models.SiteTypeReverseProxy {
+			continue
+		}
+
 		if s.Port > 0 {
 			g.portOwners[s.Port] = principals
 		}
@@ -200,10 +218,9 @@ func (p *Proxy) InvalidateUpstreamGuard() {
 	p.invalidateUpstreamGuard()
 }
 
-// checkUpstream returns an error wrapping ErrForeignUpstream when addr belongs
-// to a site owned by someone other than the owner of siteID. A guard that
-// cannot decide is rebuilt once and asked again; a guard that cannot be built
-// refuses the upstream.
+// checkUpstream refuses foreign sites and restricted destinations unless
+// the requesting site is exclusively administered by an administrator.
+// Unknown destinations are rechecked once before failing closed.
 func (p *Proxy) checkUpstream(ctx context.Context, siteID int64, addr netip.AddrPort) error {
 	g, err := p.loadUpstreamGuard(ctx, false)
 	if err != nil {
@@ -215,13 +232,29 @@ func (p *Proxy) checkUpstream(ctx context.Context, siteID int64, addr netip.Addr
 		if g, err = p.loadUpstreamGuard(ctx, true); err != nil {
 			return err
 		}
-		foreign, _ = g.check(siteID, addr)
+		foreign, known = g.check(siteID, addr)
 	}
 
-	if foreign {
-		logger.Warn("proxy: refused upstream %s for site %d: owned by another user", addr, siteID)
+	// authorize unowned internal destinations against current permissions
+	// rather than a potentially stale cached administrator role
+	if !known {
+		if _, exists := g.siteOwners[siteID]; exists {
+			allowed, err := db.IsAdminExclusiveSite(ctx, p.database, siteID)
+			if err != nil {
+				return err
+			}
+			if allowed {
+				foreign, known = false, true
+			}
+		}
+	}
+
+	// refuse foreign destinations and anything still unresolved
+	if foreign || !known {
+		logger.Warn("proxy: refused unauthorized upstream %s for site %d", addr, siteID)
 		return fmt.Errorf("%w: %s", ErrForeignUpstream, addr)
 	}
+
 	return nil
 }
 
