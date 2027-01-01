@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"podnest/internal/apiutil"
@@ -95,7 +96,7 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// protect prepared images throughout the bulk recreation
-	release := s.podman.HoldImages()
+	release := sync.OnceFunc(s.podman.HoldImages())
 	defer release()
 
 	// prep the images
@@ -154,6 +155,21 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	// release prepared images before attempting cleanup
+	release()
+
+	// prune dangling images only after a successful bulk recreation
+	if !failed {
+		ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+		defer cancel()
+
+		if _, err := s.podman.PruneImages(ctx); err != nil {
+			logger.Warn("recreate: image prune failed: %v", err)
+		}
+	}
+
+	// return the results
 	apiutil.JSON(w, http.StatusOK, results)
 }
 
