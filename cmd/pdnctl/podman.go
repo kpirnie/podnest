@@ -51,7 +51,7 @@ var containersCmd = &cobra.Command{
 // pullImagesCmd re-pulls every tagged image already present on the host
 var pullImagesCmd = &cobra.Command{
 	Use:   "pull-images",
-	Short: "Pull updated versions of the current podman images",
+	Short: "Pull updated images and prune dangling images",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runPullImages()
 	},

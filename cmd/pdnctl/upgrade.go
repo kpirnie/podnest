@@ -19,7 +19,7 @@ import (
 // upgradeCmd updates PodNest and refreshes the required images and site pods.
 var upgradeCmd = &cobra.Command{
 	Use:   "upgrade",
-	Short: "Update PodNest, refresh required images, recreate every site pod, and clean up disposable scanner containers",
+	Short: "Update PodNest, refresh images, recreate site pods, and prune dangling images and disposable scanner containers",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runUpgrade()
 	},
