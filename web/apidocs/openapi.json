@@ -3161,51 +3161,38 @@
         "tags": [
           "Sites"
         ],
-        "summary": "Create prune images",
+        "summary": "Prune dangling images",
+        "description": "Administrator only. Removes untagged images not referenced by existing containers. Cleanup is deferred while site recreation requires prepared images.",
         "operationId": "post_sites_prune_images",
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "Image cleanup completed successfully",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Success"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "type": "object",
+                  "required": [
+                    "pruned"
+                  ],
+                  "properties": {
+                    "pruned": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Number of images removed"
+                    }
+                  }
                 }
               }
             }
           },
           "401": {
-            "description": "Not authenticated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "description": "Not authenticated"
           },
           "403": {
-            "description": "Forbidden",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "description": "Administrator access required"
           },
-          "404": {
-            "description": "Not found",
+          "500": {
+            "description": "Image cleanup failed or was deferred due to an active recreation",
             "content": {
               "application/json": {
                 "schema": {
@@ -3214,21 +3201,9 @@
               }
             }
           }
-        },
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": true
-              }
-            }
-          },
-          "description": "TODO: document request body."
         }
       }
-    },
+    },    
     "/sites/{id}": {
       "delete": {
         "tags": [
@@ -8520,11 +8495,20 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "additionalProperties": true
+                "properties": {
+                  "install_wordpress": {
+                    "type": "boolean",
+                    "description": "Setting false on an existing WordPress site clears its HTML directory and converts it to a PHP site. Omit to preserve the existing site type."
+                  },
+                  "prune": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Prune dangling images after successful recreation. Honored only for administrators. Cleanup failures do not fail recreation."
+                  }
+                }
               }
             }
-          },
-          "description": "TODO: document request body."
+          }
         }
       }
     },
