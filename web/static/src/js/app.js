@@ -124,9 +124,20 @@ document.addEventListener("kp:bulk-action", async (e) => {
         ids.map(id => api.post(`/sites/${id}/${action}`, undefined, timeout))
     );
 
+    const failed = results.filter(r => r.status === "rejected").length;
+
+    // prune dangling images once all selected sites have been recreated
+    if (action === "recreate" && failed === 0 && window.KP?.user?.role === 99) {
+        try {
+            await api.post("/sites/prune-images", undefined, 150000);
+        } catch (err) {
+            console.warn("Dangling image cleanup failed:", err);
+        }
+    }
+
     hideProgressModal();
 
-    const failed = results.filter(r => r.status === "rejected").length;
+    // check the failure
     if (failed === 0) {
         toast.success(`${action.charAt(0).toUpperCase() + action.slice(1)} complete for ${ids.length} site${ids.length !== 1 ? "s" : ""}`);
     } else {
