@@ -57,6 +57,27 @@ var pullImagesCmd = &cobra.Command{
 	},
 }
 
+// pruneImagesCmd removes dangling images through the panel.
+var pruneImagesCmd = &cobra.Command{
+	Use:   "prune-images",
+	Short: "Remove dangling Podman images",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		s, err := loadState()
+		if err != nil {
+			return err
+		}
+
+		fmt.Println(">>> Pruning dangling images")
+		if err := pruneImages(s); err != nil {
+			return err
+		}
+
+		fmt.Println(">>> Image cleanup complete")
+		return nil
+	},
+}
+
 // podRestartCmd restarts the pod belonging to a single site
 var podRestartCmd = &cobra.Command{
 	Use:   "pod-restart <site>",
@@ -96,7 +117,7 @@ var fixPermissionsCmd = &cobra.Command{
 
 // wire up the podman subcommands
 func init() {
-	rootCmd.AddCommand(imagesCmd, containersCmd, pullImagesCmd, podRestartCmd, fixPermissionsCmd)
+	rootCmd.AddCommand(imagesCmd, containersCmd, pullImagesCmd, pruneImagesCmd, podRestartCmd, fixPermissionsCmd)
 }
 
 // runPullImages pulls a fresh copy of every tagged image on the host, reporting

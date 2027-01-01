@@ -157,6 +157,7 @@ Once running, the UI is available at: `http://your-host:9000`
 | `pdnctl update` | Self-update the `pdnctl` binary, then pull the newest image on the current channel and restart |
 | `pdnctl update --version <latest\|rc\|beta\|vX.Y.Z>` | Switch channels or pin to a specific release — future updates retain the selected tag |
 | `pdnctl pull-images` | Refresh existing tagged images, then prune dangling images |
+| `pdnctl prune-images` | Remove dangling images without affecting tagged images or existing containers |
 | `pdnctl upgrade` | Verify `~/.pn.env` and ensure the service unit loads it, run `update`, refresh required images, recreate every site pod, and clean up disposable scanner containers and dangling images |
 | `pdnctl start` / `pdnctl stop` / `pdnctl restart` | Control the PodNest service |
 | `pdnctl status` | Show the install summary and service status |

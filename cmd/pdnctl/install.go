@@ -285,6 +285,7 @@ func runInstall(recoverData func(*user.User, int, string) error) error {
     pdnctl start | stop | restart | status
     pdnctl update [--version latest|rc|beta|vX.Y.Z]
     pdnctl pull-images
+	pdnctl prune-images
     pdnctl upgrade
     pdnctl uninstall
 `, installPort)
