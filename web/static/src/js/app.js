@@ -10,8 +10,8 @@ import { parseHash, router } from './router.js';
 import { toast } from './toast.js';
 import { viewAdminLogs } from './views/admin-logs.js';
 import { viewAuditLog } from './views/audit-log.js';
-import { refreshDRWarning, viewDisasterRecovery } from './views/disaster-recovery.js';
 import { tearDownDashboard, viewDashboard } from './views/dashboard.js';
+import { refreshDRWarning, viewDisasterRecovery } from './views/disaster-recovery.js';
 import { viewNodes } from './views/nodes.js';
 import { viewSecurity } from './views/security.js';
 import { viewSettings } from './views/settings.js';
@@ -96,7 +96,7 @@ document.addEventListener("click", async (e) => {
         case "recreate":
             showProgressModal("Recreating Pod", "Recreating containers for this site - this may take a few minutes...");
             try {
-                await api.post(`/sites/${id}/recreate`);
+                await api.post(`/sites/${id}/recreate`, { prune: window.KP?.user?.role === 99 });
                 hideProgressModal();
                 toast.success("Pod recreated");
                 router.go("sites");

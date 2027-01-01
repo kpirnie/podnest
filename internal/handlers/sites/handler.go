@@ -1198,6 +1198,7 @@ func (h *Handler) apiSiteRecreate(w http.ResponseWriter, r *http.Request) {
 	// Legacy clients may send a prune field, which is ignored.
 	var recreateReq struct {
 		InstallWordPress *bool `json:"install_wordpress"`
+		Prune            bool  `json:"prune"`
 	}
 	json.NewDecoder(r.Body).Decode(&recreateReq) //nolint — body is optional
 
@@ -1218,6 +1219,18 @@ func (h *Handler) apiSiteRecreate(w http.ResponseWriter, r *http.Request) {
 		siteMutationError(w, err)
 		return
 	}
+
+	// only administrators may trigger host-wide image cleanup
+	if recreateReq.Prune && auth.UserFromContext(r.Context()).Role == models.RoleAdmin {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		if _, err := h.Podman.PruneImages(ctx); err != nil {
+			logger.Warn("recreate: image prune failed for site %s: %v", site.Name, err)
+		}
+	}
+
+	// return
 	apiutil.JSON(w, http.StatusOK, map[string]string{"status": status})
 }
 

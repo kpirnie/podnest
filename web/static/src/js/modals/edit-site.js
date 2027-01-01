@@ -186,6 +186,7 @@ export async function showEditSiteModal(site) {
         try {
           await api.post(`/sites/${site.ID}/recreate`, {
             install_wordpress: installWordPress,
+            prune: window.KP?.user?.role === 99,
           });
           hideProgressModal();
           toast.success("Site updated and pod recreated");
