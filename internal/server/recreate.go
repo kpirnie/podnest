@@ -173,6 +173,25 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 	apiutil.JSON(w, http.StatusOK, results)
 }
 
+// pruneImages handles dangling image cleanup requested by the local pdnctl command.
+func (s *Server) pruneImages(w http.ResponseWriter, r *http.Request) {
+	if !s.checkRecreateReadiness(w) {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+	defer cancel()
+
+	if _, err := s.podman.PruneImages(ctx); err != nil {
+		logger.Warn("image cleanup: %v", err)
+		apiutil.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// refreshGlobalImages
 func (s *Server) refreshGlobalImages(sftpImage, fail2banImage string) error {
 	s.globalServicesMu.Lock()
 	defer s.globalServicesMu.Unlock()

@@ -1195,7 +1195,7 @@ func (h *Handler) apiSiteRecreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Legacy clients may send a prune field, which is ignored.
+	// capture the recreation options and optional administrator image cleanup
 	var recreateReq struct {
 		InstallWordPress *bool `json:"install_wordpress"`
 		Prune            bool  `json:"prune"`

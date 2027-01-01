@@ -8,11 +8,16 @@ package main
 // pull-images, and pod-restart — thin rootless-podman wrappers run as the
 // podnest service user.
 import (
+	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -126,6 +131,39 @@ func runPullImages() error {
 	if failed > 0 {
 		return fmt.Errorf("%d image(s) failed to pull", failed)
 	}
+	fmt.Println(">>> Pruning dangling images")
+	if err := pruneImages(s); err != nil {
+		fmt.Printf("WARNING: could not prune dangling images: %v\n", err)
+	}
+	return nil
+}
+
+// pruneImages requests cleanup through the panel's private control socket.
+func pruneImages(s *State) error {
+	socket := filepath.Join(s.DataPath, ".disaster-recovery", "control.sock")
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			dialer := net.Dialer{Timeout: 2 * time.Second}
+			return dialer.DialContext(ctx, "unix", socket)
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   150 * time.Second,
+	}
+
+	response, err := client.Post("http://podnest/prune-images", "", nil)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("image prune returned HTTP %d", response.StatusCode)
+	}
+
 	return nil
 }
 

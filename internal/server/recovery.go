@@ -173,6 +173,7 @@ func (s *Server) startControlSocket(withRecovery bool) error {
 	}
 	mux.HandleFunc("GET /recreate", s.recreateReadiness)
 	mux.HandleFunc("POST /recreate", s.recreateAllSites)
+	mux.HandleFunc("POST /prune-images", s.pruneImages)
 	control := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	s.goTracked(func() {
 		if err := control.Serve(listener); err != nil && err != http.ErrServerClosed {
