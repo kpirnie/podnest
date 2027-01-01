@@ -1285,6 +1285,14 @@ func (h *Handler) recreateSite(ctx context.Context, site *models.Site, installWo
 	}
 	refs := modules.SiteImages(&imageSite, varnishKV)
 	prepared := h.PreparedImages
+
+	// bulk recreation already holds the image protection lock
+	if prepared == nil {
+		release := h.PodmanClient.HoldImages()
+		defer release()
+	}
+
+	// prep the images
 	if prepared == nil {
 		pullCtx, cancel := context.WithTimeout(ctx, 45*time.Minute)
 		defer cancel()

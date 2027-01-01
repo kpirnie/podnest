@@ -94,6 +94,11 @@ func (s *Server) recreateAllSites(w http.ResponseWriter, r *http.Request) {
 			refs = append(refs, modules.SiteImages(site, varnish[site.ID])...)
 		}
 	}
+	// protect prepared images throughout the bulk recreation
+	release := s.podman.HoldImages()
+	defer release()
+
+	// prep the images
 	prepared, err := s.podman.PrepareImages(s.ctx, refs)
 	if err != nil {
 		logger.Error("recreate: prepare images: %v", err)

@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"podnest/internal/logger"
+	"sync"
 	"time"
 )
 
@@ -25,6 +26,7 @@ type Client struct {
 	http         *http.Client
 	streamClient *http.Client // no timeout — context drives cancellation for streams
 	socketPath   string
+	imageMu      sync.RWMutex
 	smtpResolver func(siteID int64, container, role string) (int, map[string]string, error)
 }
 

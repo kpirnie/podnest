@@ -735,10 +735,22 @@ func (c *Client) WatchEvents(ctx context.Context, onEvent func()) error {
 	}
 }
 
+// HoldImages prevents pruning while prepared images are needed for recreation.
+func (c *Client) HoldImages() func() {
+	c.imageMu.RLock()
+	return c.imageMu.RUnlock
+}
+
 // PruneImages removes dangling (untagged) images from the local store —
 // the API equivalent of `podman image prune -f`. Returns the number of
 // images reclaimed so callers can log the result.
 func (c *Client) PruneImages(ctx context.Context) (int, error) {
+
+	// skip pruning while a recreation still needs its prepared images
+	if !c.imageMu.TryLock() {
+		return 0, fmt.Errorf("image cleanup deferred: images are in use")
+	}
+	defer c.imageMu.Unlock()
 
 	// send the prune request to the libpod images prune endpoint; with no
 	// filters supplied the daemon removes only dangling images, matching the
