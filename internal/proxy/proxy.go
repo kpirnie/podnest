@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -305,6 +306,22 @@ func New(cfg Config) *Proxy {
 		logger.Error("failed to generate self-signed cert: %v", err)
 	}
 
+	// Capability in the ClientHello does not establish trust in a new self-signed
+	// identity. Only installations that provision it for clients opt in.
+	var pqSelfCert tls.Certificate
+	if host := strings.TrimSpace(os.Getenv("PN_MLDSA_SELF_SIGNED_HOST")); host != "" {
+		host, err := normalizeACMEDomain(host)
+		if err == nil && strings.ContainsAny(host, "*:/\\") {
+			err = fmt.Errorf("expected an exact DNS hostname")
+		}
+		if err == nil {
+			pqSelfCert, err = selfSignedMLDSACert(cfg.CertDir, host)
+		}
+		if err != nil {
+			logger.Error("failed to configure ML-DSA-65 self-signed cert: %v", err)
+		}
+	}
+
 	// SERVE IT - SSL/TLS
 	p.httpsSrv = &http.Server{
 		Addr:    ":443",
@@ -319,6 +336,13 @@ func New(cfg Config) *Proxy {
 		TLSConfig: &tls.Config{
 			GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 				cert, err := p.manager.GetCertificate(hello)
+				if err != nil && pqSelfCert.Certificate != nil &&
+					slices.Contains(hello.SupportedVersions, tls.VersionTLS13) &&
+					!(len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto) &&
+					hello.ServerName != "" && hello.SupportsCertificate(&pqSelfCert) == nil {
+					logger.Debug("ACME certificate unavailable for %s, using ML-DSA-65 self-signed", hello.ServerName)
+					return &pqSelfCert, nil
+				}
 				if err != nil && selfCert.Certificate != nil {
 					logger.Debug("ACME certificate unavailable for %s, using self-signed", hello.ServerName)
 					return &selfCert, nil

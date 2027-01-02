@@ -5,6 +5,7 @@
 package proxy
 
 import (
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -103,5 +104,69 @@ func selfSignedCert(certDir string) (tls.Certificate, error) {
 		return tls.Certificate{}, fmt.Errorf("save self-signed certificate: %w", err)
 	}
 
+	return cert, nil
+}
+
+// selfSignedMLDSACert loads or creates a hostname-bound fallback for clients
+// configured to trust this installation's ML-DSA certificate.
+func selfSignedMLDSACert(certDir, host string) (tls.Certificate, error) {
+	const name = "self-signed-mldsa65.pem"
+
+	bundle, err := os.ReadFile(filepath.Join(certDir, name))
+	if err == nil {
+		cert, err := tls.X509KeyPair(bundle, bundle)
+		if err != nil {
+			return tls.Certificate{}, err
+		}
+		if cert.Leaf == nil {
+			cert.Leaf, err = x509.ParseCertificate(cert.Certificate[0])
+			if err != nil {
+				return tls.Certificate{}, err
+			}
+		}
+		key, ok := cert.PrivateKey.(*mldsa.PrivateKey)
+		if !ok || key.PublicKey().Parameters() != mldsa.MLDSA65() ||
+			!acmeCertUsable(&cert) || cert.Leaf.VerifyHostname(host) != nil ||
+			cert.Leaf.SignatureAlgorithm != x509.MLDSA65 ||
+			cert.Leaf.CheckSignature(cert.Leaf.SignatureAlgorithm, cert.Leaf.RawTBSCertificate, cert.Leaf.Signature) != nil {
+			return tls.Certificate{}, errors.New("invalid cached ML-DSA-65 fallback certificate")
+		}
+		return cert, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return tls.Certificate{}, err
+	}
+
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		Subject:     pkix.Name{CommonName: host},
+		DNSNames:    []string{host},
+		NotBefore:   now.Add(-time.Minute),
+		NotAfter:    now.AddDate(10, 0, 0),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.PublicKey(), key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	if err := writeCertFile(certDir, name, append(certPEM, keyPEM...), true); err != nil {
+		return tls.Certificate{}, fmt.Errorf("save ML-DSA-65 fallback certificate: %w", err)
+	}
 	return cert, nil
 }

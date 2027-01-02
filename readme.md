@@ -402,6 +402,18 @@ podman logs podnest 2>&1 | grep "default admin created"
 
 If you used `podnest init`, log in with the credentials you provided during setup. The `serve` command only auto-seeds the generated admin account above if no admin account exists at startup.
 
+### Post-quantum TLS and certificate trust
+
+HTTPS and HTTP/3 use Go's default key exchange preferences, including hybrid ML-KEM in TLS 1.3. HTTPS also accepts TLS 1.2 for compatibility. Verify the negotiated protocol and group at the PodNest origin. A CDN or another TLS terminator negotiates independently. The certificate checks below force TLS 1.2 to inspect the classical certificate selection.
+
+Public certificates currently use the existing Let's Encrypt ECDSA and RSA profiles. PodNest uses P-384 for new ACME account keys and TLS-ALPN-01 validation certificates. It stages a P-384 key before rolling over an existing P-256 account and preserves the account identity. Keep the certificate directory, including any pending key, together when restoring from backup.
+
+For a controlled deployment, set `PN_MLDSA_SELF_SIGNED_HOST` to the exact DNS hostname clients use. PodNest keeps a separate ML-DSA-65 self-signed certificate and serves it for that hostname when an ACME certificate is unavailable and the TLS 1.3 client supports the signature scheme. Clients must trust the certificate explicitly. Extract just the public certificate with `openssl x509 -in certs/self-signed-mldsa65.pem -out podnest-mldsa65.crt`. Distribute only the extracted certificate and keep the source PEM private. Clients that need this identity should trust the replacement before a planned rotation or hostname change. Compatible ACME certificates take precedence and the classical self-signed fallback remains available for other clients.
+
+ML-DSA-44 ACME account support requires an ACME client that can sign ML-DSA requests. Public post-quantum certificate issuance and trust depend on support for Merkle Tree Certificates in the CA and client ecosystem. [Let's Encrypt account key support](https://community.letsencrypt.org/t/ml-dsa-acme-account-keys/254613) and [Merkle Tree Certificate staging](https://community.letsencrypt.org/t/merkle-tree-certificates-in-staging/254759)
+
+The SFTP image source uses Debian Trixie's OpenSSH defaults for key exchange and configures persistent RSA and Ed25519 host keys. Verify the actual image and negotiated algorithms on the deployed endpoint. Keep the existing host keys and distribute new fingerprints before retiring an older host key. [OpenSSH post-quantum key agreement](https://www.openssh.com/pq.html)
+
 ### Verify TLS certificates
 
 After startup certificate warming, run these checks from the PodNest host. Set `domain` to a configured site or admin hostname. If checking remotely, replace `127.0.0.1` with the PodNest origin IP. Connecting directly to the origin lets you inspect PodNest's certificates even when public traffic goes through Cloudflare or another proxy.
