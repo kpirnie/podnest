@@ -85,6 +85,9 @@ func (p *Proxy) WarmCaches(justTrustedProxies bool) error {
 // WarmCache loads all registered domain→port+siteID mappings from the database
 // and atomically installs them. Called once on startup.
 func (p *Proxy) warmCache() error {
+	if err := p.loadSiteTLS(); err != nil {
+		return err
+	}
 
 	// load all domain entries from the database
 	entries, err := db.GetAllDomainEntries(p.database)
@@ -196,7 +199,6 @@ func (p *Proxy) warmTLSCache() {
 				logger.Debug("WarmTLSCache: could not pre-load cert for '%s': %v", adminDomain, err)
 			}
 		}
-
 
 		// load the current domain cache snapshot
 		ptr := p.cache.Load()

@@ -17,7 +17,7 @@ import (
 // siteColumns is the canonical SELECT column list for all site queries
 const siteColumns = `
 	id, uid, parent_id, name, port, php_version, site_status, site_type, runtime_version,
-	start_command, pma_port, created, updated`
+	start_command, pma_port, hybrid_tls_required, created, updated`
 
 // scanSite returns a slice of pointers into s matching siteColumns order
 func scanSite(s *models.Site) []any {
@@ -27,7 +27,7 @@ func scanSite(s *models.Site) []any {
 	return []any{
 		&s.ID, &s.UID, &s.ParentID, &s.Name, &s.Port,
 		&s.PHPVersion, &s.SiteStatus, &s.SiteType, &s.RuntimeVersion,
-		&s.StartCommand, &s.PMAPort,
+		&s.StartCommand, &s.PMAPort, &s.HybridTLSRequired,
 		&s.Created, &s.Updated,
 	}
 }
@@ -39,10 +39,10 @@ func CreateSite(db *sql.DB, s *models.Site) error {
 	res, err := db.Exec(`
 		INSERT INTO kppn_sites
 			(uid, parent_id, name, port, php_version, site_status, site_type, runtime_version,
-			 start_command, pma_port)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 start_command, pma_port, hybrid_tls_required)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.UID, s.ParentID, s.Name, s.Port, s.PHPVersion, s.SiteStatus, s.SiteType,
-		s.RuntimeVersion, s.StartCommand, s.PMAPort,
+		s.RuntimeVersion, s.StartCommand, s.PMAPort, s.HybridTLSRequired,
 	)
 	if err != nil {
 		logger.Error("CreateSite: failed to insert site record: %v", err)
@@ -141,6 +141,39 @@ func UpdateSite(db *sql.DB, s *models.Site) error {
 
 	// return any error that occurred during the update operation
 	logger.Debug("Updated site with ID %d", s.ID)
+	return err
+}
+
+// HybridTLSSites returns the sites that require a TLS 1.3 hybrid key exchange.
+func HybridTLSSites(db *sql.DB) (map[int64]struct{}, error) {
+	rows, err := db.Query(`SELECT id FROM kppn_sites WHERE hybrid_tls_required = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	sites := make(map[int64]struct{})
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		sites[id] = struct{}{}
+	}
+	return sites, rows.Err()
+}
+
+// SetSiteHybridTLS updates only the site's inbound TLS policy.
+func SetSiteHybridTLS(db *sql.DB, id int64, required bool) error {
+	res, err := db.Exec(`UPDATE kppn_sites SET hybrid_tls_required = ?, updated = ? WHERE id = ?`,
+		required, time.Now().UTC(), id)
+	if err != nil {
+		return err
+	}
+	count, err := res.RowsAffected()
+	if err == nil && count != 1 {
+		return sql.ErrNoRows
+	}
 	return err
 }
 

@@ -130,6 +130,7 @@ func migrateColumns(db *sql.DB) error {
 		`ALTER TABLE kppn_sites ADD COLUMN runtime_version INTEGER`,
 		`ALTER TABLE kppn_sites ADD COLUMN start_command TEXT`,
 		`ALTER TABLE kppn_sites ADD COLUMN pma_port  INTEGER`,
+		`ALTER TABLE kppn_sites ADD COLUMN hybrid_tls_required INTEGER NOT NULL DEFAULT 0`,
 		// TOTP support
 		`ALTER TABLE kppn_users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE kppn_users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`,
@@ -547,6 +548,7 @@ CREATE TABLE IF NOT EXISTS kppn_sites (
     runtime_version INTEGER,
     start_command   TEXT,
     pma_port        INTEGER,
+    hybrid_tls_required INTEGER NOT NULL DEFAULT 0,
     created         DATETIME NOT NULL DEFAULT (datetime('now')),
     updated         DATETIME
 );

@@ -222,20 +222,21 @@ type Session struct {
 
 // site data structure
 type Site struct {
-	ID             int64
-	UID            int64
-	ParentID       int64 // 0 = no parent; >0 = ID of the site this was cloned from
-	Name           string
-	Port           int
-	PHPVersion     int
-	SiteStatus     int
-	SiteType       int
-	RuntimeVersion *int
-	Runtime        *Runtime `json:"Runtime,omitempty"`
-	StartCommand   string
-	PMAPort        int
-	Created        time.Time
-	Updated        *time.Time
+	ID                int64
+	UID               int64
+	ParentID          int64 // 0 = no parent; >0 = ID of the site this was cloned from
+	Name              string
+	Port              int
+	PHPVersion        int
+	SiteStatus        int
+	SiteType          int
+	RuntimeVersion    *int
+	Runtime           *Runtime `json:"Runtime,omitempty"`
+	StartCommand      string
+	PMAPort           int
+	HybridTLSRequired bool
+	Created           time.Time
+	Updated           *time.Time
 }
 
 // ContainerHealth holds the last-known health state for a single container.

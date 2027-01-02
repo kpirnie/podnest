@@ -109,6 +109,14 @@ export function renderOverviewTab(site, domains, sftp, parentID = 0, parentName 
                             <button class="uk-button kp-btn-ghost kp-btn-sm" id="domain-cancel-btn">Cancel</button>
                         </div>
                     </div>
+                    <label class="uk-display-block uk-margin-small-top">
+                        <input id="site-hybrid-tls" class="uk-checkbox" type="checkbox"
+                            aria-describedby="site-hybrid-tls-help" ${site.HybridTLSRequired ? "checked" : ""}>
+                        Require hybrid TLS key exchange
+                    </label>
+                    <p id="site-hybrid-tls-help" class="kp-muted uk-text-small uk-margin-small-top uk-margin-remove-bottom">
+                        Applies to all domains on this site. Clients connecting to PodNest must support TLS 1.3 with hybrid ML-KEM.
+                    </p>
                 </div>
 
                 <div class="kp-card uk-padding-small uk-margin-small-top">
@@ -216,6 +224,23 @@ export function wireDomainActions(root, siteId) {
 }
 
 export function wireOverviewTab(root, siteId, site = null, pushTargets = []) {
+    root.querySelector("#site-hybrid-tls")?.addEventListener("change", async (event) => {
+        const field = event.currentTarget;
+        const required = field.checked;
+        field.disabled = true;
+        try {
+            const policy = await api.put(`/sites/${siteId}/tls`, { hybrid_tls_required: required });
+            if (site) site.HybridTLSRequired = policy.hybrid_tls_required;
+            field.checked = policy.hybrid_tls_required;
+            toast.success("Site TLS policy saved");
+        } catch (err) {
+            field.checked = !required;
+            toast.error(err.message);
+        } finally {
+            field.disabled = false;
+        }
+    });
+
     root.querySelector('#sftp-regen-btn')?.addEventListener('click', async () => {
         const btn  = root.querySelector('#sftp-regen-btn');
         const orig = btn.innerHTML;

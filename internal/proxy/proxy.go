@@ -112,8 +112,10 @@ type Proxy struct {
 	adminDomain       string
 	adminPort         int
 	appPath           string
-	adminMu           sync.RWMutex                                     // guards adminDomain only
-	cache             atomic.Pointer[map[string]domainEntry]           // domain → entry; swapped atomically on every change
+	adminMu           sync.RWMutex                           // guards adminDomain only
+	cache             atomic.Pointer[map[string]domainEntry] // domain → entry; swapped atomically on every change
+	hybridTLS         atomic.Pointer[map[int64]struct{}]
+	hybridTLSMu       sync.Mutex
 	secCache          atomic.Pointer[securityCache]                    // compiled rule sets; swapped atomically on rule changes
 	wafEnabled        atomic.Bool                                      // true when global WAF is on
 	wafEngine         atomic.Pointer[WAFEngine]                        // global compiled engine
@@ -359,6 +361,8 @@ func New(cfg Config) *Proxy {
 		},
 	}
 
+	p.configureSiteTLS(p.httpsSrv.TLSConfig)
+
 	// SERVE IT - QUIC
 	p.http3Srv = &http3.Server{
 		Addr:      ":443",
@@ -379,6 +383,9 @@ func New(cfg Config) *Proxy {
 
 // Start launches HTTP, HTTPS, and HTTP/3 listeners.
 func (p *Proxy) Start() error {
+	if err := p.loadSiteTLS(); err != nil {
+		return fmt.Errorf("load site TLS policies: %w", err)
+	}
 
 	tlsListener, err := net.Listen("tcp", p.httpsSrv.Addr)
 	if err != nil {
@@ -478,6 +485,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	siteName := ""
 	if siteID > 0 {
 		siteName = entry.siteName
+	}
+
+	// A request can reuse a connection opened for another hostname. Check the
+	// negotiated exchange against the routed site before serving any content.
+	if p.requiresHybridTLS(siteID) && !hybridTLSConnection(r.TLS) {
+		status := http.StatusMisdirectedRequest
+		if r.TLS == nil {
+			status = http.StatusForbidden
+		}
+		http.Error(w, "TLS 1.3 with hybrid ML-KEM key exchange is required for this site", status)
+		p.writeAccessLog(r, status, 0, start, time.Since(start), clientIPStr, siteID, siteName)
+		return
 	}
 
 	// check redirect rules before security enforcement — redirects are intentional

@@ -10883,6 +10883,29 @@
         ]
       }
     },
+    "/sites/{id}/tls": {
+      "put": {
+        "tags": ["Sites"],
+        "summary": "Set the inbound TLS policy for a site",
+        "description": "Applies to every domain on the site. Disabled by default. Enabling requires a fresh TLS 1.3 hybrid ML-KEM exchange for HTTPS and HTTP/3 requests. Certificate authentication and ACME validation keep their existing behavior. GET /sites/{id} returns the setting as site.HybridTLSRequired.",
+        "operationId": "put_sites_id_tls",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["hybrid_tls_required"], "properties": { "hybrid_tls_required": { "type": "boolean" } } } } }
+        },
+        "responses": {
+          "200": { "description": "Saved TLS policy", "content": { "application/json": { "schema": { "type": "object", "required": ["hybrid_tls_required"], "properties": { "hybrid_tls_required": { "type": "boolean" } } } } } },
+          "400": { "description": "Invalid site ID or policy" },
+          "401": { "description": "Not authenticated" },
+          "403": { "description": "Forbidden" },
+          "404": { "description": "Site not found" },
+          "409": { "description": "Site is busy" }
+        }
+      }
+    },
     "/sites/{id}/status": {
       "get": {
         "tags": [

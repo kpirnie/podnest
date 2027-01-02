@@ -60,6 +60,7 @@ type SitesProxy interface {
 	ForgetSite(siteID int64, port int)
 	PurgeRespCache(siteID int64)
 	WarmCaches(justTrustedProxies bool) error
+	SetSiteHybridTLS(siteID int64, required bool) error
 	InvalidateUpstreamGuard()
 }
 
@@ -96,6 +97,7 @@ func (h *Handler) RegisterRoutes(api *http.ServeMux) {
 	api.HandleFunc("POST /sites", h.apiCreateSite)
 	api.HandleFunc("GET /sites/{id}", h.apiGetSite)
 	api.HandleFunc("PUT /sites/{id}", h.apiUpdateSite)
+	api.HandleFunc("PUT /sites/{id}/tls", h.apiSetSiteTLS)
 	api.HandleFunc("DELETE /sites/{id}", h.apiDeleteSite)
 	api.HandleFunc("POST /sites/{id}/start", h.apiSiteStart)
 	api.HandleFunc("POST /sites/{id}/stop", h.apiSiteStop)
@@ -819,6 +821,32 @@ func (h *Handler) apiUpdateSite(w http.ResponseWriter, r *http.Request) {
 	// log the successful update of the site and return the updated site details in the response
 	logger.Debug("updated site %d: %s", site.ID, site.Name)
 	apiutil.JSON(w, http.StatusOK, site)
+}
+
+// apiSetSiteTLS changes the inbound TLS policy for an authorized site.
+func (h *Handler) apiSetSiteTLS(w http.ResponseWriter, r *http.Request) {
+	site, release, ok := h.ResolveSiteMutation(w, r)
+	if !ok {
+		return
+	}
+	defer release()
+
+	var req struct {
+		HybridTLSRequired *bool `json:"hybrid_tls_required"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.HybridTLSRequired == nil {
+		apiutil.ErrorMsg(w, http.StatusBadRequest, "hybrid_tls_required must be a boolean")
+		return
+	}
+
+	prior := db.SnapshotSite(h.DB, site.ID)
+	if err := h.Proxy.SetSiteHybridTLS(site.ID, *req.HybridTLSRequired); err != nil {
+		logger.Error("apiSetSiteTLS: failed to update site %d: %v", site.ID, err)
+		apiutil.ErrorMsg(w, http.StatusInternalServerError, "could not save site TLS policy")
+		return
+	}
+	*r = *r.WithContext(audit.WithStateContext(r.Context(), prior, db.SnapshotSite(h.DB, site.ID)))
+	apiutil.JSON(w, http.StatusOK, req)
 }
 
 // apiDeleteSite handles the deletion of a site, including stopping and removing its pod, creating a final backup if configured, removing associated resources, and cleaning up the site directory.
