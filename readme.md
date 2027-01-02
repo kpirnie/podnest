@@ -624,7 +624,7 @@ Day-to-day usage, configuration, and the full API reference are documented in th
 - **Stats & Traffic** — dashboard and per-site stats
 - **Resource Monitoring** — host resource watcher and throttling
 - **User Management** — users, roles, two-factor authentication
-- **Node Linking** — parent/child nodes, pairing codes, user sync, single sign-on into child nodes, unparenting
+- **Node Linking** — parent/child nodes, pairing codes, user sync, single sign-on into child nodes, unparenting. New pairings use ML-DSA-65. Existing Ed25519 links keep working. To migrate a link, upgrade both peers, edit the child on the parent, select **Re-key this link**, and complete the acknowledgement in the new tab. If the acknowledgement is interrupted, repeat **Re-key this link** to resume the same rotation. Keep both peers on a release that supports ML-DSA-65 after migration. If you suspect the old signing key was compromised, use local administrator access to unparent the child and establish a fresh pairing.
 - **Settings** — general, trusted proxies, backup schedule, S3, notifications, resources, export/import
 - **Notifications** — channels and per-user opt-in
 - **Cron Jobs** — per-site scheduled jobs

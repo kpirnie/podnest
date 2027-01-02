@@ -167,7 +167,7 @@ func (s *Server) applyNodeAssertion(w http.ResponseWriter, r *http.Request, toke
 			return "", nil, errors.New("a node with children cannot be paired under a parent")
 		}
 
-		if !nodelink.ValidPublicKey(peek.PubKey) {
+		if !nodelink.IsPQPublicKey(peek.PubKey) {
 			return "", nil, errNodeLinkInvalid
 		}
 		a, err := nodelink.Verify(token, peek.PubKey, origin)
@@ -210,10 +210,10 @@ func (s *Server) applyNodeAssertion(w http.ResponseWriter, r *http.Request, toke
 			return "", nil, err
 		}
 		if a.PubKey != "" {
-			if !nodelink.ValidPublicKey(a.PubKey) {
+			if !nodelink.IsPQPublicKey(a.PubKey) {
 				return "", nil, errNodeLinkInvalid
 			}
-			if err := db.UpdateNodeParentKey(s.cfg.DB, a.PubKey); err != nil {
+			if err := db.UpdateNodeParentKey(s.cfg.DB, parent.LinkID, parent.ParentPub, a.PubKey); err != nil {
 				return "", nil, errNodeLinkFailed
 			}
 			logger.Info("parent link %s re-keyed", a.LinkID)

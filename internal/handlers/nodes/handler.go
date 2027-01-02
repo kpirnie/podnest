@@ -7,6 +7,7 @@ package nodes
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -30,11 +31,13 @@ const nodeNameMax = 100
 
 // nodeView is the API shape of a child node — never carries the private key.
 type nodeView struct {
-	ID      int64  `json:"id"`
-	Name    string `json:"name"`
-	URL     string `json:"url"`
-	Status  int    `json:"status"`
-	Created string `json:"created"`
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	URL          string `json:"url"`
+	Status       int    `json:"status"`
+	Created      string `json:"created"`
+	KeyAlgorithm string `json:"key_algorithm"`
+	RekeyPending bool   `json:"rekey_pending"`
 }
 
 // RegisterRoutes mounts node link management routes onto api.
@@ -102,12 +105,18 @@ func (h *Handler) apiListNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]nodeView, 0, len(nodes))
 	for _, n := range nodes {
+		algorithm := "unavailable"
+		if pub, err := nodelink.PublicKey(n.PrivKey); err == nil {
+			algorithm = nodelink.PublicKeyAlgorithm(pub)
+		}
 		out = append(out, nodeView{
-			ID:      n.ID,
-			Name:    n.Name,
-			URL:     n.URL,
-			Status:  n.Status,
-			Created: n.Created.Format("2006-01-02 15:04:05"),
+			KeyAlgorithm: algorithm,
+			RekeyPending: n.RekeyPending,
+			ID:           n.ID,
+			Name:         n.Name,
+			URL:          n.URL,
+			Status:       n.Status,
+			Created:      n.Created.Format("2006-01-02 15:04:05"),
 		})
 	}
 	apiutil.JSON(w, http.StatusOK, out)
@@ -234,22 +243,38 @@ func (h *Handler) apiUpdateNode(w http.ResponseWriter, r *http.Request) {
 	op := &models.NodeOp{NodeID: n.ID, Op: models.NodeOpUpdate, NewURL: newURL}
 	newPub := ""
 	if req.Rekey {
-		priv, pub, err := nodelink.GenerateKey()
+		pending, err := db.GetPendingNodeRekey(h.DB, n.ID)
 		if err != nil {
 			apiutil.Error(w, http.StatusInternalServerError, err)
 			return
 		}
-		op.NewKey = priv
-		newPub = pub
+		if pending != nil {
+			if newURL != "" && newURL != pending.NewURL {
+				apiutil.Error(w, http.StatusConflict, db.ErrNodeRekeyPending)
+				return
+			}
+			op = pending
+			newPub, err = nodelink.PublicKey(op.NewKey)
+		} else {
+			op.NewKey, newPub, err = nodelink.GenerateKey()
+		}
+		if err != nil {
+			apiutil.Error(w, http.StatusInternalServerError, err)
+			return
+		}
 	}
 
 	aud := n.URL
-	if newURL != "" {
-		aud = newURL
+	if op.NewURL != "" {
+		aud = op.NewURL
 	}
 	link, err := h.signOp(r, n, op, nodelink.OpUpdate, aud, n.PrivKey, func(a *nodelink.Assertion) {
 		a.PubKey = newPub
 	})
+	if errors.Is(err, db.ErrNodeRekeyPending) {
+		apiutil.Error(w, http.StatusConflict, err)
+		return
+	}
 	if err != nil {
 		apiutil.Error(w, http.StatusInternalServerError, err)
 		return
@@ -277,6 +302,10 @@ func (h *Handler) apiRemoveNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	link, err := h.signOp(r, n, &models.NodeOp{NodeID: n.ID, Op: models.NodeOpUnpair}, nodelink.OpUnpair, n.URL, n.PrivKey, nil)
+	if errors.Is(err, db.ErrNodeRekeyPending) {
+		apiutil.Error(w, http.StatusConflict, err)
+		return
+	}
 	if err != nil {
 		apiutil.Error(w, http.StatusInternalServerError, err)
 		return
@@ -366,14 +395,19 @@ func (h *Handler) signOp(r *http.Request, n *models.Node, op *models.NodeOp, kin
 		fill(a)
 	}
 
-	token, err := nodelink.Sign(privKey, a)
+	var token string
+	if op.NewKey == "" {
+		token, err = nodelink.Sign(privKey, a)
+	} else {
+		token, err = nodelink.Sign(privKey, a, op.NewKey)
+	}
 	if err != nil {
 		logger.Error("signOp: failed to sign %s for node %d: %v", kind, n.ID, err)
 		return "", err
 	}
 
 	op.ExpiresAt = time.Now().UTC().Add(nodelink.OpTTL)
-	if err := db.CreateNodeOp(h.DB, op, ack); err != nil {
+	if err := db.CreateNodeOp(h.DB, op, ack, privKey); err != nil {
 		return "", err
 	}
 	return aud + "/node/link#t=" + token, nil

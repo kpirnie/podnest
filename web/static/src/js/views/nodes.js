@@ -60,10 +60,16 @@ function nodeRow(n) {
     const status = n.status === NODE_PAIRED
         ? `<span class="kp-status kp-status-running">Paired</span>`
         : `<span class="kp-status kp-status-restarting">Pending</span>`;
+    const keyNotice = n.key_algorithm === "Ed25519"
+        ? "Legacy Ed25519. Upgrade both nodes, then edit this node and select Re-key this link."
+        : n.key_algorithm === "unavailable" ? "Link key unavailable." : n.key_algorithm;
     return `<tr>
         <td><strong>${escapeHtml(n.name)}</strong></td>
         <td><span style="font-family:monospace">${escapeHtml(n.url)}</span></td>
-        <td>${status}</td>
+        <td>${status}
+            ${keyNotice ? `<div class="kp-muted uk-text-small">${escapeHtml(keyNotice)}</div>` : ""}
+            ${n.rekey_pending ? '<div class="kp-muted uk-text-small">Re-key pending. Edit this node and select Re-key this link to resume.</div>' : ""}
+        </td>
         <td><span class="kp-muted">${escapeHtml(n.created)}</span></td>
         <td>
             <div class="uk-flex" style="gap:6px;justify-content:flex-end">

@@ -332,6 +332,9 @@
 
     <!-- footer / logout -->
     <div class="kp-sidebar-footer">
+        {{if .LegacyParentKey}}
+        <p class="kp-muted uk-text-small">This parent link uses legacy Ed25519. Upgrade both nodes and re-key it from the parent.</p>
+        {{end}}
         {{if and (eq .User.Role 99) .CanPair}}
         <a href="#" class="kp-nav-link kp-pair-code-link">
             <span class="kp-nav-icon" uk-icon="icon: link; ratio: 0.9"></span>

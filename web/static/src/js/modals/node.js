@@ -47,7 +47,7 @@ export function showEditNodeModal(node) {
             <input id="kp-node-name" class="uk-input kp-input" type="text" maxlength="100" value="${escapeHtml(node.name)}" autocomplete="off">
             <label class="kp-label uk-margin-small-top">URL</label>
             <input id="kp-node-url" class="uk-input kp-input" type="text" value="${escapeHtml(node.url)}" autocomplete="off"
-                ${node.status !== 2 ? "disabled" : ""}>
+                ${node.status !== 2 || node.rekey_pending ? "disabled" : ""}>
             <label class="uk-margin-small-top uk-display-block">
                 <input id="kp-node-rekey" class="uk-checkbox" type="checkbox" ${node.status !== 2 ? "disabled" : ""}> &nbsp;Re-key this link
             </label>`,

@@ -5,7 +5,9 @@
 package nodelink
 
 import (
+	"crypto"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/base32"
 	"encoding/base64"
@@ -89,35 +91,56 @@ func NewAssertion(op, linkID, aud string) (*Assertion, error) {
 	}, nil
 }
 
-// GenerateKey returns a new Ed25519 link keypair as base64 seed and public key.
+const pqKeyPrefix = "mldsa65:"
+
+// GenerateKey returns a new ML-DSA-65 link keypair as a tagged seed and public key.
 func GenerateKey() (string, string, error) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		return "", "", err
 	}
-	return base64.StdEncoding.EncodeToString(priv.Seed()), base64.StdEncoding.EncodeToString(pub), nil
+	return pqKeyPrefix + base64.StdEncoding.EncodeToString(priv.Bytes()),
+		pqKeyPrefix + base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()), nil
 }
 
-// PublicKey derives the base64 public key from a base64 private key seed.
+// PublicKey derives the encoded public key from an encoded private seed.
 func PublicKey(privKey string) (string, error) {
 	priv, err := decodePriv(privKey)
 	if err != nil {
 		return "", err
 	}
-	return base64.StdEncoding.EncodeToString(priv.Public().(ed25519.PublicKey)), nil
+	switch pub := priv.Public().(type) {
+	case *mldsa.PublicKey:
+		return pqKeyPrefix + base64.StdEncoding.EncodeToString(pub.Bytes()), nil
+	case ed25519.PublicKey:
+		return base64.StdEncoding.EncodeToString(pub), nil
+	}
+	return "", fmt.Errorf("invalid node private key")
 }
 
-// decodePriv decodes a base64 private key seed.
-func decodePriv(privKey string) (ed25519.PrivateKey, error) {
-	seed, err := base64.StdEncoding.DecodeString(privKey)
-	if err != nil || len(seed) != ed25519.SeedSize {
+func decodePriv(privKey string) (crypto.Signer, error) {
+	encoded, pq := strings.CutPrefix(privKey, pqKeyPrefix)
+	seed, err := decodeCanonical(base64.StdEncoding, encoded)
+	if err != nil || (!pq && len(seed) != ed25519.SeedSize) || (pq && len(seed) != mldsa.PrivateKeySize) {
 		return nil, fmt.Errorf("invalid node private key")
+	}
+	if pq {
+		return mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
 	}
 	return ed25519.NewKeyFromSeed(seed), nil
 }
 
-// Sign serializes and signs an assertion, returning the token.
-func Sign(privKey string, a *Assertion) (string, error) {
+func decodeCanonical(enc *base64.Encoding, s string) ([]byte, error) {
+	decoded, err := enc.Strict().DecodeString(s)
+	if err != nil || enc.EncodeToString(decoded) != s {
+		return nil, ErrInvalidAssertion
+	}
+	return decoded, nil
+}
+
+// Sign serializes and signs an assertion, returning the token. A re-key also
+// proves possession of the proposed key, so an already-rotated child can retry.
+func Sign(privKey string, a *Assertion, next ...string) (string, error) {
 	priv, err := decodePriv(privKey)
 	if err != nil {
 		return "", err
@@ -126,34 +149,61 @@ func Sign(privKey string, a *Assertion) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return b64.EncodeToString(payload) + "." + b64.EncodeToString(ed25519.Sign(priv, payload)), nil
+	sig, err := priv.Sign(rand.Reader, payload, crypto.Hash(0))
+	if err != nil {
+		return "", err
+	}
+	if len(next) != 0 {
+		replacement, err := decodePriv(next[0])
+		if err != nil {
+			return "", err
+		}
+		proof, err := replacement.Sign(rand.Reader, payload, crypto.Hash(0))
+		if err != nil {
+			return "", err
+		}
+		sig = append(sig, proof...)
+	}
+	token := b64.EncodeToString(payload) + "." + b64.EncodeToString(sig)
+	if len(token) > maxTokenLen {
+		return "", ErrInvalidAssertion
+	}
+	return token, nil
 }
 
-// split decodes a token into its payload and signature.
-func split(token string) ([]byte, []byte, error) {
+// split decodes the signed payload and up to two signatures.
+func split(token string) ([]byte, []byte, []byte, error) {
 	if len(token) == 0 || len(token) > maxTokenLen {
-		return nil, nil, ErrInvalidAssertion
+		return nil, nil, nil, ErrInvalidAssertion
 	}
-	parts := strings.SplitN(token, ".", 2)
-	if len(parts) != 2 {
-		return nil, nil, ErrInvalidAssertion
+	payloadPart, sigPart, ok := strings.Cut(token, ".")
+	if !ok {
+		return nil, nil, nil, ErrInvalidAssertion
 	}
-	payload, err := b64.DecodeString(parts[0])
+	payload, err := decodeCanonical(b64, payloadPart)
 	if err != nil {
-		return nil, nil, ErrInvalidAssertion
+		return nil, nil, nil, ErrInvalidAssertion
 	}
-	sig, err := b64.DecodeString(parts[1])
-	if err != nil || len(sig) != ed25519.SignatureSize {
-		return nil, nil, ErrInvalidAssertion
+	sig, err := decodeCanonical(b64, sigPart)
+	if err != nil {
+		return nil, nil, nil, ErrInvalidAssertion
 	}
-	return payload, sig, nil
+	switch len(sig) {
+	case ed25519.SignatureSize, mldsa.MLDSA65SignatureSize:
+		return payload, sig, nil, nil
+	case ed25519.SignatureSize + mldsa.MLDSA65SignatureSize, 2 * mldsa.MLDSA65SignatureSize:
+		boundary := len(sig) - mldsa.MLDSA65SignatureSize
+		return payload, sig[:boundary], sig[boundary:], nil
+	default:
+		return nil, nil, nil, ErrInvalidAssertion
+	}
 }
 
 // Peek decodes an assertion WITHOUT verifying it. Only for choosing which key
 // to verify with (the link ID) or, when pairing, reading the key the assertion
 // presents — nothing it returns may be acted on before Verify succeeds.
 func Peek(token string) (*Assertion, error) {
-	payload, _, err := split(token)
+	payload, _, _, err := split(token)
 	if err != nil {
 		return nil, err
 	}
@@ -168,20 +218,27 @@ func Peek(token string) (*Assertion, error) {
 // clock and the expected audience, returning the assertion when all pass.
 // Nonce replay is the caller's to enforce, since it needs storage.
 func Verify(token, pubKey, aud string) (*Assertion, error) {
-	payload, sig, err := split(token)
+	payload, sig, proof, err := split(token)
 	if err != nil {
 		return nil, err
 	}
-	pub, err := base64.StdEncoding.DecodeString(pubKey)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return nil, ErrInvalidAssertion
-	}
-	if !ed25519.Verify(ed25519.PublicKey(pub), payload, sig) {
-		return nil, ErrInvalidAssertion
-	}
-
 	a := &Assertion{}
 	if err := json.Unmarshal(payload, a); err != nil {
+		return nil, ErrInvalidAssertion
+	}
+	if a.Op == OpUpdate && a.PubKey != "" && proof == nil {
+		return nil, ErrInvalidAssertion
+	}
+	if proof != nil {
+		if a.Op != OpUpdate || !verifySignature(a.PubKey, payload, proof) {
+			return nil, ErrInvalidAssertion
+		}
+		// A retry after the child committed is authenticated only by its pin.
+		if pubKey == a.PubKey {
+			sig = proof
+		}
+	}
+	if !verifySignature(pubKey, payload, sig) {
 		return nil, ErrInvalidAssertion
 	}
 

@@ -13,6 +13,7 @@ import (
 	"podnest/internal/db"
 	"podnest/internal/logger"
 	"podnest/internal/models"
+	"podnest/internal/nodelink"
 	"podnest/internal/version"
 	"podnest/web"
 )
@@ -47,6 +48,7 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		parent, pErr := db.GetNodeParent(s.cfg.DB)
 		children, cErr := db.CountNodes(s.cfg.DB)
 		data["CanPair"] = pErr == nil && cErr == nil && parent == nil && children == 0
+		data["LegacyParentKey"] = pErr == nil && parent != nil && nodelink.PublicKeyAlgorithm(parent.ParentPub) == "Ed25519"
 	}
 
 	// per-request CSP nonce for inline <script> tags

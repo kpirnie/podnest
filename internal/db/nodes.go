@@ -6,6 +6,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -37,7 +38,8 @@ func CreateNode(db *sql.DB, n *models.Node) error {
 // GetAllNodes returns every child node link ordered by name.
 func GetAllNodes(db *sql.DB) ([]*models.Node, error) {
 	rows, err := db.Query(`
-		SELECT id, name, url, link_id, priv_key, status, created, updated
+		SELECT id, name, url, link_id, priv_key, status, created, updated,
+		       EXISTS (SELECT 1 FROM kppn_node_ops WHERE node_id = kppn_nodes.id AND durable_rekey = 1)
 		FROM kppn_nodes ORDER BY name ASC`,
 	)
 	if err != nil {
@@ -49,7 +51,7 @@ func GetAllNodes(db *sql.DB) ([]*models.Node, error) {
 	var nodes []*models.Node
 	for rows.Next() {
 		n := &models.Node{}
-		if err := rows.Scan(&n.ID, &n.Name, &n.URL, &n.LinkID, &n.PrivKey, &n.Status, &n.Created, &n.Updated); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.URL, &n.LinkID, &n.PrivKey, &n.Status, &n.Created, &n.Updated, &n.RekeyPending); err != nil {
 			logger.Error("GetAllNodes: failed to scan node row: %v", err)
 			return nil, err
 		}
@@ -124,11 +126,32 @@ func CountNodes(db *sql.DB) (int, error) {
 	return n, nil
 }
 
+// ErrNodeRekeyPending indicates that a pending rotation must be resumed first.
+var ErrNodeRekeyPending = errors.New("a re-key is pending; resume it using Re-key this link")
+
+// GetPendingNodeRekey loads the encrypted replacement saved for a retry.
+func GetPendingNodeRekey(db *sql.DB, nodeID int64) (*models.NodeOp, error) {
+	op := &models.NodeOp{NodeID: nodeID, Op: models.NodeOpUpdate}
+	err := db.QueryRow(`SELECT new_url, new_key FROM kppn_node_ops
+		WHERE node_id = ? AND durable_rekey = 1`, nodeID).Scan(&op.NewURL, &op.NewKey)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	op.NewKey, err = openNodeKey(op.NewKey)
+	if err != nil {
+		return nil, err
+	}
+	return op, nil
+}
+
 // CreateNodeOp records a pending operation on a child link, replacing any
 // operation already pending on it. Only the hash of the acknowledgement secret
 // is stored — the raw value travels to the child and back through the browser,
 // and possession of it is what proves the child applied the change.
-func CreateNodeOp(db *sql.DB, o *models.NodeOp, ack string) error {
+func CreateNodeOp(db *sql.DB, o *models.NodeOp, ack, signingKey string) error {
 	newKey, err := sealNodeKey(o.NewKey)
 	if err != nil {
 		logger.Error("CreateNodeOp: failed to seal key for node %d: %v", o.NodeID, err)
@@ -141,15 +164,44 @@ func CreateNodeOp(db *sql.DB, o *models.NodeOp, ack string) error {
 	}
 	defer tx.Rollback()
 
+	// A concurrent acknowledgement must not leave this assertion signed with
+	// a retired key or let another operation replace a possibly pinned key.
+	var activeKey string
+	if err := tx.QueryRow(`SELECT priv_key FROM kppn_nodes WHERE id = ?`, o.NodeID).Scan(&activeKey); err != nil {
+		return err
+	}
+	activeKey, err = openNodeKey(activeKey)
+	if err != nil {
+		return err
+	}
+	if activeKey != signingKey {
+		return ErrNodeRekeyPending
+	}
+
+	var pendingKey, pendingURL string
+	err = tx.QueryRow(`SELECT new_key, new_url FROM kppn_node_ops
+		WHERE node_id = ? AND durable_rekey = 1`, o.NodeID).Scan(&pendingKey, &pendingURL)
+	if err == nil {
+		pendingKey, err = openNodeKey(pendingKey)
+		if err != nil {
+			return err
+		}
+		if o.NewKey == "" || o.NewKey != pendingKey || o.NewURL != pendingURL {
+			return ErrNodeRekeyPending
+		}
+	} else if err != sql.ErrNoRows {
+		return err
+	}
+
 	if _, err := tx.Exec(`DELETE FROM kppn_node_ops WHERE node_id = ?`, o.NodeID); err != nil {
 		logger.Error("CreateNodeOp: failed to clear pending ops for node %d: %v", o.NodeID, err)
 		return err
 	}
 
 	res, err := tx.Exec(`
-		INSERT INTO kppn_node_ops (node_id, op, ack_hash, new_url, new_key, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		o.NodeID, o.Op, hashToken(ack), o.NewURL, newKey, o.ExpiresAt.UTC(),
+		INSERT INTO kppn_node_ops (node_id, op, ack_hash, new_url, new_key, expires_at, durable_rekey)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		o.NodeID, o.Op, hashToken(ack), o.NewURL, newKey, o.ExpiresAt.UTC(), o.NewKey != "",
 	)
 	if err != nil {
 		logger.Error("CreateNodeOp: failed to create op for node %d: %v", o.NodeID, err)
@@ -246,13 +298,19 @@ func CreateNodeParent(db *sql.DB, linkID, parentPub string) error {
 }
 
 // UpdateNodeParentKey replaces the parent link's public key after a re-key.
-func UpdateNodeParentKey(db *sql.DB, parentPub string) error {
-	_, err := db.Exec(`
-		UPDATE kppn_node_parent SET parent_pub = ?, updated = ? WHERE id = 1`,
-		parentPub, time.Now().UTC(),
+func UpdateNodeParentKey(db *sql.DB, linkID, currentPub, parentPub string) error {
+	res, err := db.Exec(`
+		UPDATE kppn_node_parent SET parent_pub = ?, updated = ?
+		WHERE id = 1 AND link_id = ? AND parent_pub = ?`,
+		parentPub, time.Now().UTC(), linkID, currentPub,
 	)
 	if err != nil {
 		logger.Error("UpdateNodeParentKey: failed to update parent key: %v", err)
+		return err
+	}
+	matched, err := res.RowsAffected()
+	if err == nil && matched != 1 {
+		return errors.New("parent link changed during re-key")
 	}
 	return err
 }
@@ -332,7 +390,7 @@ func DeleteExpiredNodeTokens(db *sql.DB) error {
 	for _, stmt := range []string{
 		`DELETE FROM kppn_node_pair_codes WHERE expires_at <= datetime('now')`,
 		`DELETE FROM kppn_node_nonces WHERE expires_at <= datetime('now')`,
-		`DELETE FROM kppn_node_ops WHERE expires_at <= datetime('now')`,
+		`DELETE FROM kppn_node_ops WHERE durable_rekey = 0 AND expires_at <= datetime('now')`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			logger.Error("DeleteExpiredNodeTokens: %v", err)

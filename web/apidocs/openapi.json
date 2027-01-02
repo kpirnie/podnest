@@ -12692,7 +12692,7 @@
         "description": "Admin only. Status 1 = pending, 2 = paired.",
         "operationId": "get_nodes",
         "responses": {
-          "200": { "description": "Success", "content": { "application/json": { "schema": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "integer" }, "name": { "type": "string" }, "url": { "type": "string" }, "status": { "type": "integer", "enum": [1, 2] }, "created": { "type": "string" } } } } } } },
+          "200": { "description": "Success", "content": { "application/json": { "schema": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "integer" }, "name": { "type": "string" }, "url": { "type": "string" }, "status": { "type": "integer", "enum": [1, 2] }, "created": { "type": "string" }, "key_algorithm": { "type": "string", "enum": ["Ed25519", "ML-DSA-65", "unavailable"] }, "rekey_pending": { "type": "boolean" } } } } } } },
           "401": { "description": "Not authenticated", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "403": { "description": "Forbidden", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
         }

@@ -144,14 +144,15 @@ const (
 
 // Node is a child PodNest instance paired beneath this one.
 type Node struct {
-	ID      int64
-	Name    string
-	URL     string
-	LinkID  string
-	PrivKey string
-	Status  int
-	Created time.Time
-	Updated *time.Time
+	ID           int64
+	Name         string
+	URL          string
+	LinkID       string
+	PrivKey      string
+	RekeyPending bool
+	Status       int
+	Created      time.Time
+	Updated      *time.Time
 }
 
 // NodeOp is a pending change to a child link, committed only once the child

@@ -187,6 +187,7 @@ func migrateColumns(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_users_node_uid ON kppn_users (node_uid)`,
 		`CREATE TABLE IF NOT EXISTS kppn_nodes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL, link_id TEXT NOT NULL UNIQUE, priv_key TEXT NOT NULL, status INTEGER NOT NULL DEFAULT 1, created DATETIME NOT NULL DEFAULT (datetime('now')), updated DATETIME)`,
 		`CREATE TABLE IF NOT EXISTS kppn_node_ops (id INTEGER PRIMARY KEY AUTOINCREMENT, node_id INTEGER NOT NULL REFERENCES kppn_nodes(id) ON DELETE CASCADE, op INTEGER NOT NULL, ack_hash TEXT NOT NULL UNIQUE, new_url TEXT NOT NULL DEFAULT '', new_key TEXT NOT NULL DEFAULT '', expires_at DATETIME NOT NULL)`,
+		`ALTER TABLE kppn_node_ops ADD COLUMN durable_rekey INTEGER NOT NULL DEFAULT 0`,
 		`CREATE INDEX IF NOT EXISTS idx_node_ops_node ON kppn_node_ops (node_id)`,
 		`CREATE TABLE IF NOT EXISTS kppn_node_parent (id INTEGER PRIMARY KEY CHECK(id = 1), link_id TEXT NOT NULL, parent_pub TEXT NOT NULL, created DATETIME NOT NULL DEFAULT (datetime('now')), updated DATETIME)`,
 		`CREATE TABLE IF NOT EXISTS kppn_node_pair_codes (code_hash TEXT PRIMARY KEY, origin TEXT NOT NULL, expires_at DATETIME NOT NULL)`,
@@ -958,6 +959,7 @@ CREATE TABLE IF NOT EXISTS kppn_node_ops (
     ack_hash   TEXT    NOT NULL UNIQUE,
     new_url    TEXT    NOT NULL DEFAULT '',
     new_key    TEXT    NOT NULL DEFAULT '',
+    durable_rekey INTEGER NOT NULL DEFAULT 0,
     expires_at DATETIME NOT NULL
 );
 
