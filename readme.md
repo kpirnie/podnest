@@ -412,7 +412,18 @@ For a controlled deployment, set `PN_MLDSA_SELF_SIGNED_HOST` to the exact DNS ho
 
 ML-DSA-44 ACME account support requires an ACME client that can sign ML-DSA requests. Public post-quantum certificate issuance and trust depend on support for Merkle Tree Certificates in the CA and client ecosystem. [Let's Encrypt account key support](https://community.letsencrypt.org/t/ml-dsa-acme-account-keys/254613) and [Merkle Tree Certificate staging](https://community.letsencrypt.org/t/merkle-tree-certificates-in-staging/254759)
 
-The SFTP image source uses Debian Trixie's OpenSSH defaults for key exchange and configures persistent RSA and Ed25519 host keys. Verify the actual image and negotiated algorithms on the deployed endpoint. Keep the existing host keys and distribute new fingerprints before retiring an older host key. [OpenSSH post-quantum key agreement](https://www.openssh.com/pq.html)
+### SFTP host keys after an image upgrade
+
+PodNest's normal `pdnctl upgrade` refreshes the global SFTP container when the image changes. Pulling the image alone does not replace a running container. The replacement mounts the same `sftp/keys` directory and keeps the existing RSA and Ed25519 keys. The image with OpenSSH 10.6 adds a persistent `ssh-mldsa44-ed25519` host key. PodNest's browser file manager executes file operations inside the container, so the host key affects external SFTP clients. [OpenSSH 10.6 release notes](https://www.openssh.org/txt/release-10.6)
+
+On the PodNest host, run these commands as the account that owns the container.
+
+```bash
+podman exec podnest-sftp-global /usr/sbin/sshd -V
+podman exec podnest-sftp-global ssh-keygen -lf /etc/ssh/keys/ssh_host_mldsa44-ed25519_key.pub
+```
+
+Distribute the new fingerprint through a trusted channel and keep existing `known_hosts` entries during rollout. From a compatible OpenSSH client, use `sftp -v -P 2222 user@host` and check the two negotiation lines separately. A hybrid exchange appears as `kex: algorithm: mlkem768x25519-sha256`. Hybrid host authentication appears as `kex: host key algorithm: ssh-mldsa44-ed25519`. Clients with a previously trusted classical host key may continue selecting that key.
 
 ### Verify TLS certificates
 
