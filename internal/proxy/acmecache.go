@@ -27,6 +27,10 @@ func (m *acmeManager) cachePut(name string, data []byte) error {
 }
 
 func writeAtomicCertFile(dir, name string, data []byte) error {
+	return writeCertFile(dir, name, data, false)
+}
+
+func writeCertFile(dir, name string, data []byte, durable bool) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -38,12 +42,22 @@ func writeAtomicCertFile(dir, name string, data []byte) error {
 	defer os.Remove(file.Name())
 
 	_, writeErr := file.Write(data)
+	if writeErr == nil && durable {
+		writeErr = file.Sync()
+	}
 	closeErr := file.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return err
 	}
 
-	return os.Rename(file.Name(), filepath.Join(dir, name))
+	if err := os.Rename(file.Name(), filepath.Join(dir, name)); err != nil || !durable {
+		return err
+	}
+	directory, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(directory.Sync(), directory.Close())
 }
 
 func (m *acmeManager) cacheDelete(name string) error {

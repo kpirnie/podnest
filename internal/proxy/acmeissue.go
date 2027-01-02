@@ -171,7 +171,11 @@ func (m *acmeManager) completeACMEOrder(ctx context.Context, client *acme.Client
 
 func (m *acmeManager) answerACMEChallenge(ctx context.Context, client *acme.Client, domain, authorizationURL string, challenge *acme.Challenge) error {
 	if challenge.Type == "tls-alpn-01" {
-		cert, err := client.TLSALPN01ChallengeCert(challenge.Token, domain)
+		key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			return err
+		}
+		cert, err := client.TLSALPN01ChallengeCert(challenge.Token, domain, acme.WithKey(key))
 		if err != nil {
 			return err
 		}
