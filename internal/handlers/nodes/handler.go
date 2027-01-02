@@ -204,7 +204,7 @@ func (h *Handler) apiUpdateNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		n.Name = name
-		if err := db.UpdateNode(h.DB, n); err != nil {
+		if err := db.RenameNode(h.DB, n.ID, name); err != nil {
 			apiutil.Error(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -334,7 +334,7 @@ func (h *Handler) apiAckNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	op, err := db.ConsumeNodeOp(h.DB, req.Ack)
+	op, name, err := db.ApplyNodeAck(h.DB, req.Ack)
 	if err != nil {
 		apiutil.Error(w, http.StatusInternalServerError, err)
 		return
@@ -344,39 +344,8 @@ func (h *Handler) apiAckNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	n, err := db.GetNodeByID(h.DB, op.NodeID)
-	if err != nil || n == nil {
-		apiutil.ErrorMsg(w, http.StatusNotFound, "node not found")
-		return
-	}
-
-	switch op.Op {
-	case models.NodeOpPair:
-		n.Status = models.NodeStatusPaired
-		if err := db.UpdateNode(h.DB, n); err != nil {
-			apiutil.Error(w, http.StatusInternalServerError, err)
-			return
-		}
-	case models.NodeOpUpdate:
-		if op.NewURL != "" {
-			n.URL = op.NewURL
-		}
-		if op.NewKey != "" {
-			n.PrivKey = op.NewKey
-		}
-		if err := db.UpdateNode(h.DB, n); err != nil {
-			apiutil.Error(w, http.StatusInternalServerError, err)
-			return
-		}
-	case models.NodeOpUnpair:
-		if err := db.DeleteNode(h.DB, n.ID); err != nil {
-			apiutil.Error(w, http.StatusInternalServerError, err)
-			return
-		}
-	}
-
-	logger.Debug("node %d (%s) acknowledged op %d", n.ID, n.Name, op.Op)
-	apiutil.JSON(w, http.StatusOK, map[string]any{"id": n.ID, "name": n.Name, "op": op.Op})
+	logger.Debug("node %d (%s) acknowledged op %d", op.NodeID, name, op.Op)
+	apiutil.JSON(w, http.StatusOK, map[string]any{"id": op.NodeID, "name": name, "op": op.Op})
 }
 
 // signOp records a pending operation with a fresh acknowledgement secret and

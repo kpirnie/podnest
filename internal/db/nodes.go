@@ -6,6 +6,7 @@ package db
 
 import (
 	"database/sql"
+	"fmt"
 	"time"
 
 	"podnest/internal/logger"
@@ -84,20 +85,12 @@ func GetNodeByID(db *sql.DB, id int64) (*models.Node, error) {
 	return n, nil
 }
 
-// UpdateNode updates a child node link's mutable fields.
-func UpdateNode(db *sql.DB, n *models.Node) error {
-	priv, err := sealNodeKey(n.PrivKey)
+// RenameNode updates the node name without writing back its key or link state.
+func RenameNode(db *sql.DB, id int64, name string) error {
+	_, err := db.Exec(`UPDATE kppn_nodes SET name = ?, updated = ? WHERE id = ?`,
+		name, time.Now().UTC(), id)
 	if err != nil {
-		logger.Error("UpdateNode: failed to seal key for node %d: %v", n.ID, err)
-		return err
-	}
-	_, err = db.Exec(`
-		UPDATE kppn_nodes SET name = ?, url = ?, priv_key = ?, status = ?, updated = ?
-		WHERE id = ?`,
-		n.Name, n.URL, priv, n.Status, time.Now().UTC(), n.ID,
-	)
-	if err != nil {
-		logger.Error("UpdateNode: failed to update node %d: %v", n.ID, err)
+		logger.Error("RenameNode: failed to rename node %d: %v", id, err)
 	}
 	return err
 }
@@ -166,40 +159,60 @@ func CreateNodeOp(db *sql.DB, o *models.NodeOp, ack string) error {
 	return tx.Commit()
 }
 
-// ConsumeNodeOp returns and deletes the unexpired pending operation matching
-// the acknowledgement secret, so an acknowledgement can be applied only once.
-// Returns nil when no operation matches.
-func ConsumeNodeOp(db *sql.DB, ack string) (*models.NodeOp, error) {
+// ApplyNodeAck applies the matching pending operation and consumes its
+// acknowledgement in the same transaction. Returns nil when no operation matches.
+func ApplyNodeAck(db *sql.DB, ack string) (*models.NodeOp, string, error) {
 	tx, err := db.Begin()
 	if err != nil {
-		logger.Error("ConsumeNodeOp: failed to begin transaction: %v", err)
-		return nil, err
+		logger.Error("ApplyNodeAck: failed to begin transaction: %v", err)
+		return nil, "", err
 	}
 	defer tx.Rollback()
 
 	o := &models.NodeOp{}
+	var name string
 	err = tx.QueryRow(`
-		SELECT id, node_id, op, new_url, new_key, expires_at
-		FROM kppn_node_ops WHERE ack_hash = ? AND expires_at > datetime('now')`, hashToken(ack),
-	).Scan(&o.ID, &o.NodeID, &o.Op, &o.NewURL, &o.NewKey, &o.ExpiresAt)
+		SELECT o.id, o.node_id, o.op, o.new_url, o.new_key, n.name
+		FROM kppn_node_ops o JOIN kppn_nodes n ON n.id = o.node_id
+		WHERE o.ack_hash = ? AND o.expires_at > datetime('now')`, hashToken(ack),
+	).Scan(&o.ID, &o.NodeID, &o.Op, &o.NewURL, &o.NewKey, &name)
 	if err == sql.ErrNoRows {
-		return nil, nil
+		return nil, "", nil
 	}
 	if err != nil {
-		logger.Error("ConsumeNodeOp: failed to retrieve op: %v", err)
-		return nil, err
+		logger.Error("ApplyNodeAck: failed to retrieve op: %v", err)
+		return nil, "", err
 	}
 
-	if o.NewKey, err = openNodeKey(o.NewKey); err != nil {
-		logger.Error("ConsumeNodeOp: failed to open new key for op %d: %v", o.ID, err)
-		return nil, err
+	if _, err := openNodeKey(o.NewKey); err != nil {
+		logger.Error("ApplyNodeAck: failed to open new key for op %d: %v", o.ID, err)
+		return nil, "", err
 	}
-
 	if _, err := tx.Exec(`DELETE FROM kppn_node_ops WHERE id = ?`, o.ID); err != nil {
-		logger.Error("ConsumeNodeOp: failed to delete op %d: %v", o.ID, err)
-		return nil, err
+		logger.Error("ApplyNodeAck: failed to delete op %d: %v", o.ID, err)
+		return nil, "", err
 	}
-	return o, tx.Commit()
+
+	switch o.Op {
+	case models.NodeOpPair:
+		_, err = tx.Exec(`UPDATE kppn_nodes SET status = ?, updated = ? WHERE id = ?`,
+			models.NodeStatusPaired, time.Now().UTC(), o.NodeID)
+	case models.NodeOpUpdate:
+		_, err = tx.Exec(`
+			UPDATE kppn_nodes SET url = COALESCE(NULLIF(?, ''), url),
+				priv_key = COALESCE(NULLIF(?, ''), priv_key), updated = ?
+			WHERE id = ?`, o.NewURL, o.NewKey, time.Now().UTC(), o.NodeID)
+	case models.NodeOpUnpair:
+		_, err = tx.Exec(`DELETE FROM kppn_nodes WHERE id = ?`, o.NodeID)
+	default:
+		err = fmt.Errorf("invalid node operation %d", o.Op)
+	}
+	if err != nil {
+		logger.Error("ApplyNodeAck: failed to apply op %d: %v", o.ID, err)
+		return nil, "", err
+	}
+	o.NewKey = ""
+	return o, name, tx.Commit()
 }
 
 // GetNodeParent returns this instance's parent link. Returns nil when unparented.
